@@ -1,3 +1,4 @@
+# LOCAL-ONLY: self-hosted backend comparison; not meaningful for SurrealDB Cloud.
 seed: 20250308
 measurement_state: fresh
 dimensions: [1024]

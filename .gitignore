@@ -1,5 +1,8 @@
 .cache/
 .venv/
+.env
+.env.*
+!.env.example
 results/
 data/
 *.npy
@@ -11,3 +14,4 @@ __pycache__/
 .ruff_cache/
 
 results-*.log
+*.log

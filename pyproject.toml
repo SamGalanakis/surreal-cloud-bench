@@ -3,9 +3,9 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
-name = "filtered-vector-bench"
+name = "surreal-cloud-bench"
 version = "0.1.0"
-description = "A fair side-by-side benchmark for filtered vector search"
+description = "Filtered vector, full-text, and hybrid benchmarks for SurrealDB Cloud"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {file = "LICENSE"}

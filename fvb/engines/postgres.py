@@ -15,7 +15,7 @@ import psycopg
 from numpy.typing import NDArray
 
 from fvb.config import EngineConfig, TextConfig
-from fvb.engines.base import Engine, PhaseStats, Row, directory_size, row_parts
+from fvb.engines.base import LocalEngine, PhaseStats, Row, directory_size, row_parts
 
 
 def _free_port() -> int:
@@ -28,7 +28,7 @@ def _vector(value: NDArray[np.float32]) -> str:
     return "[" + ",".join(format(float(item), ".9g") for item in value) + "]"
 
 
-class PostgresEngine(Engine):
+class PostgresEngine(LocalEngine):
     """One isolated PostgreSQL cluster or pgvector container."""
 
     name = "postgres"

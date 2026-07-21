@@ -113,18 +113,6 @@ class Engine(abc.ABC):
     def version(self) -> dict[str, str]:
         """Return server and extension versions."""
 
-    @abc.abstractmethod
-    def process_roots(self) -> list[int]:
-        """Return host process IDs at the roots of the engine process tree."""
-
-    def memory_process_groups(self) -> dict[str, list[int]]:
-        """Return separately attributable process-root groups for memory sampling."""
-        return {"engine": self.process_roots()}
-
-    @abc.abstractmethod
-    def disk_bytes(self) -> int:
-        """Return durable storage bytes for this cell."""
-
     def analyze(self) -> None:
         """Refresh optimizer statistics when the engine exposes that operation."""
 
@@ -136,6 +124,26 @@ class Engine(abc.ABC):
                    vector: NDArray[np.float32]) -> None:
         """Apply one mutation; adapters may override when churn is supported."""
         raise NotImplementedError(f"{self.name} does not implement churn")
+
+    def managed(self) -> bool:
+        """Return whether the service lifecycle is outside this process."""
+        return False
+
+
+class LocalEngine(Engine):
+    """Engine contract extension for host-local process and storage instrumentation."""
+
+    @abc.abstractmethod
+    def process_roots(self) -> list[int]:
+        """Return host process IDs at the roots of the engine process tree."""
+
+    def memory_process_groups(self) -> dict[str, list[int]]:
+        """Return separately attributable process-root groups for memory sampling."""
+        return {"engine": self.process_roots()}
+
+    @abc.abstractmethod
+    def disk_bytes(self) -> int:
+        """Return durable storage bytes for this cell."""
 
     def alive(self) -> bool:
         """Return whether at least one reported root process still exists."""

@@ -1,3 +1,4 @@
+# LOCAL-ONLY: self-hosted backend/transport control; not a Cloud config.
 seed: 20250308
 measurement_state: fresh
 dimensions: [64]

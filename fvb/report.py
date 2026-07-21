@@ -22,6 +22,7 @@ from matplotlib.path import Path as PlotPath
 
 
 COLORS = {
+    "surrealdb_cloud": "#9b51e0",
     "surrealdb": "#2a78d6",
     "surrealdb-rocksdb-http": "#2a78d6",
     "surrealdb-rocksdb-ws": "#7558c9",
@@ -30,6 +31,7 @@ COLORS = {
     "postgres": "#008300",
 }
 DISPLAY = {
+    "surrealdb_cloud": "SurrealDB Cloud",
     "surrealdb": "SurrealDB",
     "surrealdb-rocksdb-http": "SurrealDB · RocksDB · HTTP",
     "surrealdb-rocksdb-ws": "SurrealDB · RocksDB · WebSocket",
@@ -41,6 +43,7 @@ FAILURE = "#e34948"
 EF_STYLES: dict[int, Literal["-", "--"]] = {40: "-", 64: "--"}
 MODE_MARKERS = {"default": "o", "strict_order": "s", "relaxed_order": "^"}
 _REPORT_STATE = "fresh"
+_REPORT_INSTANCE = ""
 
 
 def _jsonl(path: Path) -> list[dict[str, Any]]:
@@ -106,6 +109,9 @@ def _save(figure: Figure, charts: Path, name: str, state_label: str | None = Non
     figure.text(0.995, 0.005, f"Measurement state: {state_label or _REPORT_STATE}",
                 ha="right", va="bottom",
                 color="#6b7280", fontsize=8)
+    if _REPORT_INSTANCE:
+        figure.text(0.005, 0.005, _REPORT_INSTANCE, ha="left", va="bottom",
+                    color="#6b7280", fontsize=8)
     figure.patch.set_facecolor("#ffffff")
     figure.tight_layout()
     for extension in ("png", "svg"):
@@ -562,7 +568,7 @@ def _effective_outcomes(events: list[dict[str, Any]],
 
 def _scale_charts(events: list[dict[str, Any]], charts: Path,
                   outcomes: dict[str, dict[str, Any]],
-                  peaks: dict[str, dict[str, float | str]]) -> None:
+                  peaks: dict[str, dict[str, float | str]], *, cloud: bool = False) -> None:
     loads = {row["cell_id"]: row for row in events if row["event"] == "load_complete"}
     colds: dict[str, list[float]] = defaultdict(list)
     for row in events:
@@ -572,8 +578,9 @@ def _scale_charts(events: list[dict[str, Any]], charts: Path,
     dimensions = sorted({_cell_parts(cell)[1] for cell in cells})
     for dimension in dimensions:
         dimension_cells = [cell for cell in cells if _cell_parts(cell)[1] == dimension]
-        figure, axis = plt.subplots(figsize=(7.5, 5))
-        for engine_index, engine in enumerate(COLORS):
+        if not cloud:
+            figure, axis = plt.subplots(figsize=(7.5, 5))
+        for engine_index, engine in enumerate(COLORS) if not cloud else []:
             points = sorted(((_cell_parts(cell)[2], float(peaks[cell]["pss"]) / 1024**3)
                              for cell in dimension_cells if _engine(cell) == engine and cell in peaks
                              and float(peaks[cell]["pss"]) > 0
@@ -585,7 +592,7 @@ def _scale_charts(events: list[dict[str, Any]], charts: Path,
                 axis.annotate(DISPLAY[engine], points[-1], xytext=(5, offset),
                               textcoords="offset points",
                               color=COLORS[engine], va="center")
-        for cell, row in outcomes.items():
+        for cell, row in outcomes.items() if not cloud else []:
             engine, dims, n_docs = _cell_parts(cell)
             if dims == dimension and row.get("outcome") != "ok":
                 cap = float(row["memory_cap_bytes"]) / 1024**3
@@ -595,11 +602,12 @@ def _scale_charts(events: list[dict[str, Any]], charts: Path,
                          row.get("outcome") == "exceeded_memory_cap" else f"failed during {phase}")
                 axis.annotate(label, (n_docs, cap), xytext=(5, 5), textcoords="offset points",
                               color=FAILURE, fontsize=9)
-        _apply_style(axis, "Peak query-phase process-tree memory", "Vectors",
-                     "PSS (GiB; RSS fallback)")
-        axis.set_xscale("log")
-        _legend_if_present(axis)
-        _save(figure, charts, f"memory-vs-scale-d{dimension}")
+        if not cloud:
+            _apply_style(axis, "Peak query-phase process-tree memory", "Vectors",
+                         "PSS (GiB; RSS fallback)")
+            axis.set_xscale("log")
+            _legend_if_present(axis)
+            _save(figure, charts, f"memory-vs-scale-d{dimension}")
 
         split_cells = [cell for cell in dimension_cells if cell in peaks and
                        (float(peaks[cell].get("surrealdb_overall_pss", 0.0)) > 0 or
@@ -688,6 +696,53 @@ def _scale_charts(events: list[dict[str, Any]], charts: Path,
             axis.set_xscale("log")
             _legend_if_present(axis)
         _save(figure, charts, f"load-vs-scale-d{dimension}")
+
+
+def _cloud_health_panel(events: list[dict[str, Any]], charts: Path) -> None:
+    """Replace unobservable memory with failures, restarts, and recovery time."""
+    cells = sorted(
+        (row for row in events if row.get("event") == "cell_complete" and
+         _engine(str(row["cell_id"])) == "surrealdb_cloud"),
+        key=lambda row: _cell_parts(str(row["cell_id"]))[1:],
+    )
+    if not cells:
+        return
+    classes = ["success", "server_error", "client_timeout", "connection_reset",
+               "connection_refused", "auth_failure"]
+    colors = ["#2e9d57", "#e34948", "#ed9b40", "#8b5cf6", "#64748b", "#c026d3"]
+    labels = [f"{_cell_parts(str(row['cell_id']))[2]:,} × "
+              f"{_cell_parts(str(row['cell_id']))[1]}" for row in cells]
+    positions = np.arange(len(cells))
+    figure, axes = plt.subplots(2, 1, figsize=(max(8, 1.8 * len(cells)), 8), sharex=True)
+    bottom = np.zeros(len(cells))
+    for classification, color in zip(classes, colors):
+        values = np.array([
+            int(cast(dict[str, int], row.get("outcome_classification_breakdown", {})).get(
+                classification, 0
+            )) for row in cells
+        ])
+        axes[0].bar(positions, values, bottom=bottom, color=color,
+                    label=classification.replace("_", " "))
+        bottom += values
+    _apply_style(axes[0], "Customer-visible query outcomes", "Cell", "Queries")
+    axes[0].legend(frameon=False, ncol=3, fontsize=8)
+
+    failures = [row for row in events if row.get("event") == "cloud_query_failure"]
+    recovery = []
+    restarts = []
+    for cell in cells:
+        cell_failures = [row for row in failures if row.get("cell_id") == cell["cell_id"]]
+        recovery.append(max((float(row.get("time_to_recover_seconds", 0))
+                             for row in cell_failures), default=0.0))
+        restarts.append(int(cell.get("restart_events", 0)))
+    axes[1].bar(positions - 0.18, recovery, 0.36, color="#2a78d6",
+                label="max time to recover (s)")
+    axes[1].bar(positions + 0.18, restarts, 0.36, color="#e34948",
+                label="restart/session-loss events")
+    _apply_style(axes[1], "Recovery and restart evidence", "Cell", "Seconds / events")
+    axes[1].set_xticks(positions, labels)
+    axes[1].legend(frameon=False)
+    _save(figure, charts, "cloud-failure-health-panel")
 
 
 def _churn_charts(suites: list[dict[str, Any]], results: Path, charts: Path) -> None:
@@ -823,6 +878,7 @@ def _markdown(events: list[dict[str, Any]], suites: list[dict[str, Any]],
               comparison_peaks: dict[tuple[str, str], dict[str, float | str]]) -> str:
     metadata = _metadata(results)
     state = _measurement_state(metadata)
+    instance = metadata.get("cloud_instance")
     versions = {row["cell_id"]: row["versions"] for row in events if row["event"] == "engine_versions"}
     starts = {row["cell_id"]: row for row in events if row["event"] == "cell_start"}
     loads = {row["cell_id"]: row for row in events if row["event"] == "load_complete"}
@@ -832,10 +888,28 @@ def _markdown(events: list[dict[str, Any]], suites: list[dict[str, Any]],
             colds[row["cell_id"]].append(float(row["time_to_first_query_seconds"]))
     lines = ["# Benchmark summary", "", f"Measurement state: **{state}**  ",
              f"Config SHA-256: `{metadata['config_sha256']}`  ",
-             f"Host: `{metadata['hostname']}` · `{metadata['platform']}` · Python `{metadata['python']}`",
-             "", "## Cell overview", "",
-             "| State | Engine | Storage | Transport | Dims | Vectors | Outcome | Version | Load rows/s | Queryable s | Load peak total GiB | Query peak total GiB | SurrealDB peak GiB | TiKV+PD peak GiB | Overall total peak GiB | Cold first-query s |",
-             "|---|---|---|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+             f"Host: `{metadata['hostname']}` · `{metadata['platform']}` · Python `{metadata['python']}`"]
+    if instance:
+        lines[5:5] = [
+            f"Declared Cloud instance: **{instance['plan']} / {instance['instance_type']} / "
+            f"{instance['compute_node_count']} node(s) / {instance['declared_vcpus']} vCPU + "
+            f"{instance['declared_ram_gib']} GiB RAM per declared node / "
+            f"{instance['provider_region']}**  ",
+            "Managed host CPU, RAM, process memory, disk layout, and restart counters are not "
+            "observable through the database endpoint; the health panel reports customer-visible evidence.",
+            "",
+        ]
+    lines += ["", "## Cell overview", ""]
+    if instance:
+        lines += [
+            "| State | Engine | Transport | Dims | Vectors | Outcome | Version | Load rows/s | Queryable s | Success | Server error | Timeout | Reset | Refused | Auth | Session/restart events | Row count correct |",
+            "|---|---|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        ]
+    else:
+        lines += [
+            "| State | Engine | Storage | Transport | Dims | Vectors | Outcome | Version | Load rows/s | Queryable s | Load peak total GiB | Query peak total GiB | SurrealDB peak GiB | TiKV+PD peak GiB | Overall total peak GiB | Cold first-query s |",
+            "|---|---|---|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
     cell_ids = sorted(set(loads) | set(outcomes), key=lambda cell: _cell_parts(cell)[1:])
     for cell in cell_ids:
         engine, dimensions, n_docs = _cell_parts(cell)
@@ -847,11 +921,27 @@ def _markdown(events: list[dict[str, Any]], suites: list[dict[str, Any]],
         version = ", ".join(f"{key} {value}" for key, value in versions.get(cell, {}).items()) or "—"
         rows_per_second = load.get("rows_per_second")
         queryable = load.get("time_to_queryable_seconds")
+        start = starts.get(cell, {})
+        if instance:
+            breakdown = cast(dict[str, int], outcome_row.get(
+                "outcome_classification_breakdown", {}
+            ))
+            lines.append(
+                f"| {state} | {DISPLAY[engine]} | {start.get('transport', '—')} | "
+                f"{dimensions} | {n_docs:,} | {outcome} | {version} | "
+                f"{_number(rows_per_second)} | {_number(queryable)} | "
+                f"{breakdown.get('success', 0)} | {breakdown.get('server_error', 0)} | "
+                f"{breakdown.get('client_timeout', 0)} | "
+                f"{breakdown.get('connection_reset', 0)} | "
+                f"{breakdown.get('connection_refused', 0)} | "
+                f"{breakdown.get('auth_failure', 0)} | {outcome_row.get('restart_events', 0)} | "
+                f"{outcome_row.get('row_count_correct', '—')} |"
+            )
+            continue
         pss = float(peaks.get(cell, {}).get("pss", 0.0))
         load_pss = float(load.get("load_peak_pss_bytes") or
                          peaks.get(cell, {}).get("load_pss", 0.0))
         cold = float(np.median(colds[cell])) if cell in colds else None
-        start = starts.get(cell, {})
         surreal_peak = float(peaks.get(cell, {}).get("surrealdb_overall_pss", 0.0))
         tikv_peak = float(peaks.get(cell, {}).get("tikv_pd_overall_pss", 0.0))
         total_peak = float(peaks.get(cell, {}).get("overall_pss", 0.0))
@@ -928,6 +1018,20 @@ def _markdown(events: list[dict[str, Any]], suites: list[dict[str, Any]],
             f"{float(row['mean_result_count']):.2f} |"
         )
     lines += _comparison_markdown(comparison_rows, comparison_peaks)
+    cloud_failures = [row for row in events if row.get("event") == "cloud_query_failure"]
+    if instance:
+        lines += ["", "## Cloud failure and health evidence", "",
+                  "| Cell | Outcome | Error | Recovered | Recovery s | Session invalidated | Re-authenticated | Row count correct |",
+                  "|---|---|---|---|---:|---|---|---|"]
+        for row in cloud_failures:
+            lines.append(
+                f"| {row['cell_id']} | {row['outcome']} | `{str(row.get('error', ''))[:120]}` | "
+                f"{row.get('recovered')} | {float(row.get('time_to_recover_seconds', 0)):.3f} | "
+                f"{row.get('restart_observed')} | {row.get('reauthenticated')} | "
+                f"{row.get('row_count_correct')} |"
+            )
+        if not cloud_failures:
+            lines.append("| — | no query failures recorded | — | — | — | — | — | — |")
     lines += ["", "## Metadata", "", "```json",
               json.dumps({"config_sha256": metadata["config_sha256"],
                           "measurement_state": state,
@@ -935,7 +1039,10 @@ def _markdown(events: list[dict[str, Any]], suites: list[dict[str, Any]],
                           "query_topics": metadata.get("config", {}).get("query_topics"),
                           "versions": versions,
                           "hardware_files": ["lscpu.txt", "meminfo.txt"]}, indent=2, sort_keys=True),
-              "```", "", "Raw plans, per-query observations, and phase memory samples remain beside this report.", ""]
+              "```", "", ("Raw plans, per-query observations, and health events remain beside "
+                            "this report." if instance else
+                            "Raw plans, per-query observations, and phase memory samples remain "
+                            "beside this report."), ""]
     return "\n".join(lines)
 
 
@@ -943,9 +1050,18 @@ def generate_report(results: Path, comparisons: Sequence[Path] = ()) -> None:
     """Generate all available charts and the Markdown summary from raw files."""
     if not (results / "metadata.json").exists():
         raise FileNotFoundError(f"not a benchmark result directory: {results}")
-    global _REPORT_STATE
+    global _REPORT_STATE, _REPORT_INSTANCE
     metadata = _metadata(results)
     _REPORT_STATE = _measurement_state(metadata)
+    instance = metadata.get("cloud_instance")
+    if instance:
+        _REPORT_INSTANCE = (
+            f"Declared tier: {instance['plan']} / {instance['instance_type']} / "
+            f"{instance['compute_node_count']} node(s) / {instance['provider_region']}"
+        )
+        DISPLAY["surrealdb_cloud"] = f"SurrealDB Cloud · {instance['instance_type']}"
+    else:
+        _REPORT_INSTANCE = ""
     charts = results / "charts"
     charts.mkdir(exist_ok=True)
     for pattern in ("*.png", "*.svg"):
@@ -960,19 +1076,51 @@ def generate_report(results: Path, comparisons: Sequence[Path] = ()) -> None:
     hybrid = [row for row in events if row["event"] == "hybrid_suite_complete"]
     all_comparison_events = list(events)
     comparison_peaks = {(str(_REPORT_STATE), cell): peak for cell, peak in peaks.items()}
+    comparison_outcomes = dict(outcomes)
+    combined_suites = list(suites)
+    combined_fts = list(fts)
+    combined_hybrid = list(hybrid)
     for comparison in comparisons:
         if not (comparison / "metadata.json").exists():
             raise FileNotFoundError(f"not a benchmark result directory: {comparison}")
         comparison_events = _events_with_state(comparison)
         all_comparison_events.extend(comparison_events)
+        comparison_metadata = _metadata(comparison)
+        comparison_instance = comparison_metadata.get("cloud_instance")
+        comparison_memory = comparison_metadata.get("memory_preflight", {})
+        if comparison_instance:
+            DISPLAY["surrealdb_cloud"] = (
+                f"SurrealDB Cloud · {comparison_instance['instance_type']}"
+            )
+        else:
+            cap = float(comparison_memory.get("effective_memory_cap_bytes", 0)) / 1024**3
+            if cap:
+                DISPLAY["surrealdb"] = f"SurrealDB self-hosted · {cap:g} GiB cap"
+        comparison_peak_values = _memory_peaks(comparison)
+        comparison_outcomes.update(_effective_outcomes(comparison_events,
+                                                       comparison_peak_values))
+        combined_suites.extend(_normalized_suite(row) for row in comparison_events
+                               if row["event"] == "suite_complete")
+        combined_fts.extend(row for row in comparison_events
+                            if row["event"] == "fts_suite_complete")
+        combined_hybrid.extend(row for row in comparison_events
+                               if row["event"] == "hybrid_suite_complete")
         comparison_state = _measurement_state(_metadata(comparison))
         comparison_peaks.update({(comparison_state, cell): peak
                                  for cell, peak in _memory_peaks(comparison).items()})
     comparison_rows = _comparison_rows(all_comparison_events)
-    if suites:
-        _selectivity_figures(suites, outcomes, charts)
-    _text_figures(fts, hybrid, outcomes, charts)
-    _scale_charts(events, charts, outcomes, peaks)
+    plotted_suites = combined_suites if comparisons else suites
+    plotted_fts = combined_fts if comparisons else fts
+    plotted_hybrid = combined_hybrid if comparisons else hybrid
+    plotted_outcomes = comparison_outcomes if comparisons else outcomes
+    if plotted_suites:
+        _selectivity_figures(plotted_suites, plotted_outcomes, charts)
+    _text_figures(plotted_fts, plotted_hybrid, plotted_outcomes, charts)
+    is_cloud = bool(instance and any(_engine(str(row.get("cell_id", "-d0-n0"))) ==
+                                     "surrealdb_cloud" for row in events if row.get("cell_id")))
+    _scale_charts(events, charts, outcomes, peaks, cloud=is_cloud)
+    if is_cloud:
+        _cloud_health_panel(events, charts)
     _churn_charts(suites, results, charts)
     _state_comparison_charts(comparison_rows, charts)
     (results / "summary.md").write_text(

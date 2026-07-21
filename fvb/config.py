@@ -50,6 +50,48 @@ class EngineConfig:
     binary: str | None = None
     storage: str = "rocksdb"
     transport: str = "http"
+    endpoint_env: str | None = None
+    auth_mode: str | None = None
+    auth_level: str = "database"
+    token_env: str | None = None
+    user_env: str | None = None
+    password_env: str | None = None
+    api_key_env: str | None = None
+    api_key_header: str = "x-api-key"
+    namespace: str = "fvb"
+    database: str = "bench"
+
+
+@dataclass(frozen=True)
+class CloudInstanceConfig:
+    """Operator-declared managed instance shape; Cloud does not expose host sizing."""
+
+    provider_region: str
+    instance_type: str
+    declared_vcpus: float
+    declared_ram_gib: float
+    compute_node_count: int
+    plan: str
+    hourly_rate_usd: float
+
+
+@dataclass(frozen=True)
+class CostConfig:
+    """Cost declaration and hard runtime limits for paid runs."""
+
+    estimated_cell_minutes: float
+    spend_threshold_usd: float
+    acknowledged: bool
+    run_wall_clock_minutes: float
+    cell_wall_clock_minutes: float
+
+
+@dataclass(frozen=True)
+class CloudConfig:
+    """Managed-service metadata and cost controls."""
+
+    instance: CloudInstanceConfig
+    cost: CostConfig
 
 
 @dataclass(frozen=True)
@@ -78,6 +120,7 @@ class BenchmarkConfig:
     text: TextConfig
     churn: ChurnConfig
     engines: dict[str, tuple[EngineConfig, ...]]
+    cloud: CloudConfig | None = None
 
     @property
     def memory_cap_bytes(self) -> int:
@@ -98,7 +141,7 @@ _TOP_KEYS = {
     "seed", "dimensions", "scales", "selectivities", "ef_values", "n_queries", "k",
     "clusters", "cluster_sigma", "batch_size", "settle_seconds", "client_timeout_seconds",
     "memory_cap_gib", "data_chunk_rows", "ground_truth_batch_rows", "postgres_modes", "churn",
-    "engines", "text", "suites", "query_topics", "measurement_state",
+    "engines", "text", "suites", "query_topics", "measurement_state", "cloud",
 }
 
 
@@ -109,30 +152,69 @@ def _positive(value: Any, name: str, *, allow_float: bool = False) -> int | floa
     return float(value) if allow_float else int(value)
 
 
+def _nonnegative_number(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise ValueError(f"{name} must be a non-negative number")
+    return float(value)
+
+
 def _engine(name: str, raw: Any, defaults: dict[str, Any] | None = None) -> EngineConfig:
     if not isinstance(raw, dict):
         raise ValueError(f"engines.{name} must be a mapping")
     values = {**(defaults or {}), **raw}
-    unknown = set(values) - {"mode", "image", "version", "binary", "storage", "transport"}
+    allowed_keys = {
+        "mode", "image", "version", "binary", "storage", "transport", "endpoint_env",
+        "auth_mode", "auth_level", "token_env", "user_env", "password_env", "api_key_env",
+        "api_key_header", "namespace", "database",
+    }
+    unknown = set(values) - allowed_keys
     if unknown:
         raise ValueError(f"unknown engines.{name} keys: {sorted(unknown)}")
     mode = values.get("mode")
-    allowed = {"docker", "binary"} if name == "surrealdb" else {"docker", "local"}
+    if name == "surrealdb":
+        allowed = {"docker", "binary"}
+    elif name == "surrealdb_cloud":
+        allowed = {"cloud"}
+    else:
+        allowed = {"docker", "local"}
     if mode not in allowed:
         raise ValueError(f"engines.{name}.mode must be one of {sorted(allowed)}")
     if mode == "docker" and not values.get("image"):
         raise ValueError(f"engines.{name}.image is required for Docker mode")
     storage = values.get("storage", "rocksdb")
-    transport = values.get("transport", "http")
-    if name == "surrealdb":
-        if storage not in {"rocksdb", "tikv"}:
+    transport = values.get("transport", "ws" if name == "surrealdb_cloud" else "http")
+    if name in {"surrealdb", "surrealdb_cloud"}:
+        if name == "surrealdb" and storage not in {"rocksdb", "tikv"}:
             raise ValueError("engines.surrealdb.storage must be one of ['rocksdb', 'tikv']")
         if transport not in {"http", "ws"}:
             raise ValueError("engines.surrealdb.transport must be one of ['http', 'ws']")
+        if name == "surrealdb_cloud":
+            if not values.get("endpoint_env"):
+                raise ValueError("engines.surrealdb_cloud.endpoint_env is required")
+            auth_mode = values.get("auth_mode")
+            if auth_mode not in {"bearer", "userpass", "api_key"}:
+                raise ValueError("engines.surrealdb_cloud.auth_mode must be bearer, userpass, or api_key")
+            if auth_mode == "bearer" and not values.get("token_env"):
+                raise ValueError("bearer auth requires engines.surrealdb_cloud.token_env")
+            if auth_mode == "userpass" and not (
+                values.get("user_env") and values.get("password_env")
+            ):
+                raise ValueError("userpass auth requires user_env and password_env")
+            if auth_mode == "api_key" and not values.get("api_key_env"):
+                raise ValueError("api_key auth requires engines.surrealdb_cloud.api_key_env")
+            if values.get("auth_level", "database") not in {"root", "namespace", "database"}:
+                raise ValueError("engines.surrealdb_cloud.auth_level must be root, namespace, or database")
     elif "storage" in values or "transport" in values:
         raise ValueError(f"engines.{name} does not support storage or transport")
     return EngineConfig(mode=mode, image=values.get("image"), version=values.get("version"),
-                        binary=values.get("binary"), storage=storage, transport=transport)
+                        binary=values.get("binary"), storage=storage, transport=transport,
+                        endpoint_env=values.get("endpoint_env"), auth_mode=values.get("auth_mode"),
+                        auth_level=values.get("auth_level", "database"),
+                        token_env=values.get("token_env"), user_env=values.get("user_env"),
+                        password_env=values.get("password_env"), api_key_env=values.get("api_key_env"),
+                        api_key_header=values.get("api_key_header", "x-api-key"),
+                        namespace=values.get("namespace", "fvb"),
+                        database=values.get("database", "bench"))
 
 
 def _engine_matrix(name: str, raw: Any) -> tuple[EngineConfig, ...]:
@@ -143,7 +225,7 @@ def _engine_matrix(name: str, raw: Any) -> tuple[EngineConfig, ...]:
     base = {key: value for key, value in raw.items() if key != "variants"}
     if variants is None:
         return (_engine(name, base),)
-    if name != "surrealdb":
+    if name not in {"surrealdb", "surrealdb_cloud"}:
         raise ValueError("only engines.surrealdb supports variants")
     if not isinstance(variants, list) or not variants:
         raise ValueError("engines.surrealdb.variants must be a non-empty list")
@@ -160,7 +242,7 @@ def load_config(path: Path) -> BenchmarkConfig:
     if not isinstance(raw, dict):
         raise ValueError("configuration root must be a mapping")
     # Text is optional so pre-extension vector-only configurations keep working unchanged.
-    missing = (_TOP_KEYS - {"text", "suites", "query_topics", "measurement_state"}) - set(raw)
+    missing = (_TOP_KEYS - {"text", "suites", "query_topics", "measurement_state", "cloud"}) - set(raw)
     unknown = set(raw) - _TOP_KEYS
     if missing or unknown:
         raise ValueError(f"configuration keys: missing={sorted(missing)}, unknown={sorted(unknown)}")
@@ -171,6 +253,8 @@ def load_config(path: Path) -> BenchmarkConfig:
     ef_values = tuple(raw["ef_values"])
     if not dimensions or any(not isinstance(v, int) or v <= 0 for v in dimensions):
         raise ValueError("dimensions must contain positive integers")
+    if tuple(sorted(set(dimensions))) != dimensions:
+        raise ValueError("dimensions must be unique and ascending for cheap-first execution")
     if not scales or any(not isinstance(v, int) or v <= 0 for v in scales):
         raise ValueError("scales must contain positive integers")
     if tuple(sorted(set(scales))) != scales:
@@ -224,8 +308,48 @@ def load_config(path: Path) -> BenchmarkConfig:
         raise ValueError("measurement_state must be one of ['fresh', 'steady']")
     engines_raw = raw["engines"]
     if (not isinstance(engines_raw, dict) or not engines_raw or
-            set(engines_raw) - {"surrealdb", "postgres"}):
-        raise ValueError("engines must define one or more of surrealdb and postgres")
+            set(engines_raw) - {"surrealdb", "surrealdb_cloud", "postgres"}):
+        raise ValueError("engines must define one or more supported engines")
+
+    cloud: CloudConfig | None = None
+    cloud_raw = raw.get("cloud")
+    if "surrealdb_cloud" in engines_raw:
+        if not isinstance(cloud_raw, dict) or set(cloud_raw) != {"instance", "cost"}:
+            raise ValueError("cloud requires exactly instance and cost mappings")
+        instance = cloud_raw["instance"]
+        cost = cloud_raw["cost"]
+        instance_keys = {"provider_region", "instance_type", "declared_vcpus",
+                         "declared_ram_gib", "compute_node_count", "plan", "hourly_rate_usd"}
+        cost_keys = {"estimated_cell_minutes", "spend_threshold_usd", "acknowledged",
+                     "run_wall_clock_minutes", "cell_wall_clock_minutes"}
+        if not isinstance(instance, dict) or set(instance) != instance_keys:
+            raise ValueError(f"cloud.instance requires exactly {sorted(instance_keys)}")
+        if not isinstance(cost, dict) or set(cost) != cost_keys:
+            raise ValueError(f"cloud.cost requires exactly {sorted(cost_keys)}")
+        if instance["plan"] not in {"Start", "Scale"}:
+            raise ValueError("cloud.instance.plan must be Start or Scale")
+        if not isinstance(cost["acknowledged"], bool):
+            raise ValueError("cloud.cost.acknowledged must be boolean")
+        cloud = CloudConfig(
+            CloudInstanceConfig(
+                str(instance["provider_region"]), str(instance["instance_type"]),
+                float(_positive(instance["declared_vcpus"], "cloud.instance.declared_vcpus", allow_float=True)),
+                float(_positive(instance["declared_ram_gib"], "cloud.instance.declared_ram_gib", allow_float=True)),
+                int(_positive(instance["compute_node_count"], "cloud.instance.compute_node_count")),
+                str(instance["plan"]),
+                _nonnegative_number(instance["hourly_rate_usd"],
+                                    "cloud.instance.hourly_rate_usd"),
+            ),
+            CostConfig(
+                float(_positive(cost["estimated_cell_minutes"], "cloud.cost.estimated_cell_minutes", allow_float=True)),
+                float(_positive(cost["spend_threshold_usd"], "cloud.cost.spend_threshold_usd", allow_float=True)),
+                bool(cost["acknowledged"]),
+                float(_positive(cost["run_wall_clock_minutes"], "cloud.cost.run_wall_clock_minutes", allow_float=True)),
+                float(_positive(cost["cell_wall_clock_minutes"], "cloud.cost.cell_wall_clock_minutes", allow_float=True)),
+            ),
+        )
+    elif cloud_raw is not None:
+        raise ValueError("cloud is only valid when surrealdb_cloud is configured")
 
     return BenchmarkConfig(
         seed=int(raw["seed"]), measurement_state=measurement_state,
@@ -261,4 +385,5 @@ def load_config(path: Path) -> BenchmarkConfig:
         churn=ChurnConfig(churn_raw["enabled"], int(_positive(churn_raw["seconds"], "churn.seconds")),
                           int(_positive(churn_raw["target_ops_per_second"], "churn.target_ops_per_second"))),
         engines={name: _engine_matrix(name, value) for name, value in engines_raw.items()},
+        cloud=cloud,
     )

@@ -1,3 +1,4 @@
+# LOCAL-ONLY: depends on an OS-enforced process memory cap.
 seed: 20250308
 measurement_state: fresh
 dimensions: [1024]

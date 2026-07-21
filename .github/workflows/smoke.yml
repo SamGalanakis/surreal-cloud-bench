@@ -43,6 +43,13 @@ jobs:
           config["engines"]["postgres"] = {"mode": "local"}
           Path("configs/ci-smoke.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
           PY
+      - name: Lint, type check, test, and scan secrets
+        run: |
+          uv sync --extra dev
+          uv run ruff check .
+          uv run mypy fvb scripts tests
+          uv run pytest
+          uv run python scripts/check_secrets.py
       - name: Run both engines and render report
         run: |
           uv run python scripts/run.py --config configs/ci-smoke.yaml --engine all --out results/ci-smoke

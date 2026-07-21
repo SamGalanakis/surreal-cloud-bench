@@ -24,7 +24,7 @@ from websockets.sync.client import ClientConnection, connect
 from websockets.typing import Subprotocol
 
 from fvb.config import EngineConfig, TextConfig
-from fvb.engines.base import Engine, PhaseStats, Row, directory_size, row_parts
+from fvb.engines.base import LocalEngine, PhaseStats, Row, directory_size, row_parts
 
 
 _ARCHIVE_SHA256 = {
@@ -40,7 +40,8 @@ TIUP_PLAYGROUND_VERSION = "v1.16.5"
 TIDB_COMPONENT_VERSION = "v8.5.3"
 
 
-def _insert_bodies(rows: Sequence[Row], max_rows: int) -> Iterable[tuple[bytes, int]]:
+def _insert_bodies(rows: Sequence[Row], max_rows: int,
+                   max_payload_bytes: int = MAX_LOAD_PAYLOAD_BYTES) -> Iterable[tuple[bytes, int]]:
     """Yield compact SurrealQL INSERT bodies bounded by rows and encoded payload bytes."""
     prefix = b"INSERT INTO item ["
     suffix = b"] RETURN NONE;"
@@ -59,11 +60,11 @@ def _insert_bodies(rows: Sequence[Row], max_rows: int) -> Iterable[tuple[bytes, 
         separator_bytes = len(encoded_rows)
         candidate_bytes = len(prefix) + encoded_bytes + separator_bytes + len(encoded) + len(suffix)
         if encoded_rows and (len(encoded_rows) >= max_rows or
-                             candidate_bytes >= MAX_LOAD_PAYLOAD_BYTES):
+                             candidate_bytes >= max_payload_bytes):
             yield prefix + b",".join(encoded_rows) + suffix, len(encoded_rows)
             encoded_rows = []
             encoded_bytes = 0
-        if len(prefix) + len(encoded) + len(suffix) >= MAX_LOAD_PAYLOAD_BYTES:
+        if len(prefix) + len(encoded) + len(suffix) >= max_payload_bytes:
             raise ValueError("one SurrealDB load row exceeds the request payload bound")
         encoded_rows.append(encoded)
         encoded_bytes += len(encoded)
@@ -77,7 +78,7 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-class SurrealDBEngine(Engine):
+class SurrealDBEngine(LocalEngine):
     """One isolated SurrealDB cell with embedded RocksDB or external TiKV."""
 
     name = "surrealdb"

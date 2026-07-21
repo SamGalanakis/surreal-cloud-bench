@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence, cast
@@ -22,9 +23,10 @@ from fvb.data import (
     tenant_name,
     text_queries_for_tier,
 )
-from fvb.engines.base import Engine, Row
+from fvb.engines.base import Engine, LocalEngine, Row
 from fvb.engines.postgres import PostgresEngine
 from fvb.engines.surrealdb import SurrealDBEngine
+from fvb.engines.surrealdb_cloud import CloudQueryError, HealthProbe, SurrealDBCloudEngine
 from fvb.ground_truth import compute_ground_truth, load_truth, ndcg_at_k, recall_at_k
 from fvb.memsample import MemorySampler, process_tree_memory_bytes
 
@@ -33,6 +35,20 @@ QUIESCENCE_CADENCE_SECONDS = 10.0
 QUIESCENCE_STABLE_SAMPLES = 12
 QUIESCENCE_RELATIVE_THRESHOLD = 0.01
 QUIESCENCE_CAP_SECONDS = 45 * 60.0
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    with path.open(encoding="utf-8") as handle:
+        return [json.loads(line) for line in handle if line.strip()]
+
+
+class NullSampler:
+    """No-op sampler used where managed host memory is intentionally unobservable."""
+
+    def sample_now(self) -> None:
+        pass
 
 
 @dataclass(frozen=True)
@@ -115,6 +131,7 @@ class CellContext:
     settings: EngineConfig | None = None
     variant_label: str | None = None
     phase: str = "prepare"
+    deadline: float | None = None
 
     @property
     def cell_id(self) -> str:
@@ -178,7 +195,8 @@ def safe_memory_cap(requested_bytes: int, available_bytes: int) -> int:
 
 
 def write_metadata(config: BenchmarkConfig, output: Path, *, available_memory_bytes: int,
-                   effective_memory_cap_bytes: int) -> None:
+                   effective_memory_cap_bytes: int,
+                   cost_estimate: dict[str, object] | None = None) -> None:
     """Capture normalized configuration, hash, and host evidence."""
     output.mkdir(parents=True, exist_ok=True)
     metadata = {
@@ -191,6 +209,8 @@ def write_metadata(config: BenchmarkConfig, output: Path, *, available_memory_by
             "effective_memory_cap_bytes": effective_memory_cap_bytes,
             "half_available_rule_applied": effective_memory_cap_bytes < config.memory_cap_bytes,
         },
+        "cloud_instance": asdict(config.cloud.instance) if config.cloud else None,
+        "cost_estimate": cost_estimate,
     }
     (output / "metadata.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n",
                                           encoding="utf-8")
@@ -204,7 +224,9 @@ def write_metadata(config: BenchmarkConfig, output: Path, *, available_memory_by
 class BenchmarkRunner:
     """Run a deterministic matrix serially and preserve every completed event."""
 
-    def __init__(self, config: BenchmarkConfig, output: Path, engines: Sequence[str]) -> None:
+    def __init__(self, config: BenchmarkConfig, output: Path, engines: Sequence[str], *,
+                 yes_i_accept_cost: bool = False, resume: bool = False,
+                 dry_run: bool = False) -> None:
         self.config = config
         self.output = output
         self.engine_names = engines
@@ -215,7 +237,15 @@ class BenchmarkRunner:
         self.memory_cap_bytes = safe_memory_cap(
             config.memory_cap_bytes, self.available_memory_bytes
         )
-        state = {"measurement_state": config.measurement_state}
+        self.yes_i_accept_cost = yes_i_accept_cost
+        self.resume = resume
+        self.dry_run = dry_run
+        self.started_monotonic = time.monotonic()
+        self.stop_requested = False
+        self.cloud_outcomes: dict[str, dict[str, int]] = {}
+        state: dict[str, Any] = {"measurement_state": config.measurement_state}
+        if config.cloud:
+            state["cloud_instance"] = asdict(config.cloud.instance)
         self.events = JsonlWriter(output / "events.jsonl", **state)
         self.queries = JsonlWriter(output / "queries.jsonl", **state)
         self.plans = JsonlWriter(output / "plans.jsonl", **state)
@@ -225,12 +255,60 @@ class BenchmarkRunner:
         self.engine_root = (self.cache_root / "runs" /
                             f"{output.name}-{config.sha256()[:12]}")
 
+    def cost_estimate(self) -> dict[str, object] | None:
+        """Return the declared, reproducible paid-run estimate."""
+        if not self.config.cloud or "surrealdb_cloud" not in self.engine_names:
+            return None
+        cells = (len(self.config.dimensions) * len(self.config.scales) *
+                 len(self.config.engines["surrealdb_cloud"]))
+        minutes = cells * self.config.cloud.cost.estimated_cell_minutes
+        total = self.config.cloud.instance.hourly_rate_usd * minutes / 60
+        return {
+            "declared_tier": self.config.cloud.instance.instance_type,
+            "declared_plan": self.config.cloud.instance.plan,
+            "declared_hourly_rate_usd": self.config.cloud.instance.hourly_rate_usd,
+            "estimated_cell_minutes": self.config.cloud.cost.estimated_cell_minutes,
+            "cell_count": cells,
+            "estimated_total_minutes": minutes,
+            "estimated_total_usd": total,
+            "spend_threshold_usd": self.config.cloud.cost.spend_threshold_usd,
+        }
+
+    def _validate_cost_acceptance(self, estimate: dict[str, object] | None) -> None:
+        if estimate is None or self.dry_run:
+            return
+        total = float(cast(float, estimate["estimated_total_usd"]))
+        assert self.config.cloud is not None
+        if (total > self.config.cloud.cost.spend_threshold_usd and
+                not (self.yes_i_accept_cost or self.config.cloud.cost.acknowledged)):
+            raise RuntimeError(
+                f"estimated cost ${total:.2f} exceeds the configured threshold; "
+                "pass --yes-i-accept-cost or set cloud.cost.acknowledged: true"
+            )
+
+    def _completed_cells(self) -> set[str]:
+        if not self.resume:
+            return set()
+        return {str(row["cell_id"]) for row in _read_jsonl(self.output / "events.jsonl")
+                if row.get("event") == "cell_complete"}
+
     def run(self) -> None:
         """Run all configured cells, continuing after cell-level failure."""
+        estimate = self.cost_estimate()
+        self._validate_cost_acceptance(estimate)
         write_metadata(
             self.config, self.output, available_memory_bytes=self.available_memory_bytes,
-            effective_memory_cap_bytes=self.memory_cap_bytes,
+            effective_memory_cap_bytes=self.memory_cap_bytes, cost_estimate=estimate,
         )
+        self.events.write("cost_preflight", estimate=estimate, dry_run=self.dry_run,
+                          accepted=bool(self.yes_i_accept_cost or
+                                        (self.config.cloud and self.config.cloud.cost.acknowledged)))
+        if estimate is not None:
+            print("Cloud cost estimate: " + json.dumps(estimate, sort_keys=True))
+        if (not self.dry_run and self.config.cloud and
+                "surrealdb_cloud" in self.engine_names):
+            self._initial_cloud_preflight()
+        completed = self._completed_cells()
         for dimensions in self.config.dimensions:
             for n_docs in self.config.scales:
                 artifacts = generate_data(self.config, dimensions, n_docs, self.data_root)
@@ -253,8 +331,69 @@ class BenchmarkRunner:
                             settings=settings, variant_label=variant_label,
                         )
                         context.directory = self.output / "cells" / context.cell_id
-                        self._run_cell(context, artifacts, truth)
+                        if context.cell_id in completed:
+                            self.events.write("cell_skipped_resume", cell_id=context.cell_id)
+                            continue
+                        if self.dry_run:
+                            self.events.write("cell_dry_run", cell_id=context.cell_id,
+                                              dimensions=dimensions, n_docs=n_docs)
+                            continue
+                        if self._run_budget_exhausted():
+                            self.events.write("run_budget_exhausted", cell_id=context.cell_id)
+                            self.stop_requested = True
+                            break
+                        if context.engine_name == "surrealdb_cloud":
+                            assert self.config.cloud is not None
+                            context.deadline = time.monotonic() + (
+                                self.config.cloud.cost.cell_wall_clock_minutes * 60
+                            )
+                            self._run_cloud_cell(context, artifacts, truth)
+                        else:
+                            self._run_cell(context, artifacts, truth)
+                    if self.stop_requested:
+                        break
+                if self.stop_requested:
+                    break
+            if self.stop_requested:
+                break
         self.events.write("run_complete")
+
+    def _initial_cloud_preflight(self) -> None:
+        """Make credentials/connectivity the first paid operation and declare tier unverifiability."""
+        settings = self.config.engines["surrealdb_cloud"][0]
+        context = CellContext("surrealdb_cloud", self.config.dimensions[0],
+                              self.config.scales[0], self.output / "preflight", settings=settings)
+        engine = self._engine(context)
+        assert isinstance(engine, SurrealDBCloudEngine)
+        started = time.perf_counter()
+        try:
+            ready = engine.start()
+            probe = engine.health_probe(None)
+            if not probe.healthy:
+                raise RuntimeError(probe.error or "Cloud preflight failed")
+            self.events.write(
+                "cloud_connectivity_preflight", outcome="success", ready_seconds=ready,
+                total_seconds=time.perf_counter() - started, health=asdict(probe),
+                declared_instance=asdict(self.config.cloud.instance) if self.config.cloud else None,
+                tier_verified=False,
+                tier_verification_note="database endpoint does not expose control-plane tier",
+                empirical_payload_limit_bytes=engine.payload_limit_bytes,
+            )
+        except BaseException as error:
+            self.events.write(
+                "cloud_connectivity_preflight", outcome="failed", error=str(error),
+                total_seconds=time.perf_counter() - started,
+            )
+            raise
+        finally:
+            engine.stop()
+
+    def _run_budget_exhausted(self) -> bool:
+        if not self.config.cloud:
+            return False
+        return time.monotonic() - self.started_monotonic >= (
+            self.config.cloud.cost.run_wall_clock_minutes * 60
+        )
 
     def _engine(self, context: CellContext) -> Engine:
         if context.settings is None:
@@ -266,6 +405,10 @@ class BenchmarkRunner:
             return SurrealDBEngine(workdir, context.dimensions,
                                    self.config.client_timeout_seconds, self.memory_cap_bytes,
                                    settings, self.cache_root, self.config.text)
+        if context.engine_name == "surrealdb_cloud":
+            return SurrealDBCloudEngine(workdir, context.dimensions,
+                                        self.config.client_timeout_seconds,
+                                        self.memory_cap_bytes, settings, self.config.text)
         return PostgresEngine(workdir, context.dimensions,
                               self.config.client_timeout_seconds, self.memory_cap_bytes,
                               settings, self.config.text)
@@ -279,11 +422,185 @@ class BenchmarkRunner:
         process = getattr(engine, "process", None)
         return bool(process and process.poll() in (-9, 137))
 
+    def _cloud_health(self, context: CellContext, engine: SurrealDBCloudEngine,
+                      boundary: str) -> HealthProbe:
+        probe = engine.health_probe(context.n_docs if engine.expected_rows is not None else None)
+        self.events.write("cloud_health", cell_id=context.cell_id, boundary=boundary,
+                          **asdict(probe))
+        return probe
+
+    def _check_cloud_budget(self, context: CellContext) -> None:
+        if self._run_budget_exhausted():
+            self.stop_requested = True
+            raise TimeoutError("hard run wall-clock budget exhausted")
+        if context.deadline is not None and time.monotonic() >= context.deadline:
+            raise TimeoutError("hard cell wall-clock budget exhausted")
+
+    def _cloud_query_call(
+        self, context: CellContext, engine: Engine, event: str,
+        fields: dict[str, object], call: Callable[[], tuple[list[int], float]],
+    ) -> tuple[list[int], float] | None:
+        """Run once, preserve failure, probe recovery, and never hide it in a retry."""
+        if not isinstance(engine, SurrealDBCloudEngine):
+            return call()
+        self._check_cloud_budget(context)
+        started = time.perf_counter()
+        try:
+            result = call()
+            self.cloud_outcomes[context.cell_id]["success"] += 1
+            return result
+        except CloudQueryError as error:
+            elapsed = time.perf_counter() - started
+            self.cloud_outcomes[context.cell_id][error.classification] += 1
+            remaining = max(0.0, (context.deadline or time.monotonic()) - time.monotonic())
+            recovery = engine.recover(context.n_docs, min(remaining, 60.0))
+            self.queries.write(
+                event, cell_id=context.cell_id, **fields, outcome=error.classification,
+                latency_seconds=elapsed, error=error.original,
+                recovered=recovery.healthy, time_to_recover_seconds=recovery.latency_seconds,
+                session_invalidated=recovery.session_invalidated,
+                reauthenticated=recovery.reauthenticated,
+                row_count_after_failure=recovery.row_count,
+                row_count_correct_after_failure=recovery.row_count_correct,
+            )
+            self.events.write(
+                "cloud_query_failure", cell_id=context.cell_id, query_event=event,
+                outcome=error.classification, error=error.original,
+                recovered=recovery.healthy, time_to_recover_seconds=recovery.latency_seconds,
+                restart_observed=recovery.session_invalidated,
+                reauthenticated=recovery.reauthenticated,
+                row_count=recovery.row_count, row_count_correct=recovery.row_count_correct,
+            )
+            if not recovery.healthy:
+                raise RuntimeError(
+                    f"terminal Cloud failure after {error.classification}: {error.original}"
+                ) from error
+            return None
+
+    def _cloud_outcome_snapshot(self, context: CellContext) -> dict[str, int] | None:
+        values = self.cloud_outcomes.get(context.cell_id)
+        return dict(values) if values is not None else None
+
+    def _cloud_outcome_delta(self, context: CellContext,
+                             before: dict[str, int] | None) -> dict[str, int] | None:
+        if before is None:
+            return None
+        current = self.cloud_outcomes[context.cell_id]
+        return {key: current[key] - before.get(key, 0) for key in current}
+
+    def _run_cloud_cell(
+        self, context: CellContext, artifacts: DataArtifacts, truth_path: Path | None,
+    ) -> None:
+        """Managed cell path with health/failure evidence instead of process instrumentation."""
+        context.directory.mkdir(parents=True, exist_ok=True)
+        engine = self._engine(context)
+        assert isinstance(engine, SurrealDBCloudEngine)
+        sampler = cast(MemorySampler, NullSampler())
+        outcomes = {name: 0 for name in (
+            "success", "server_error", "client_timeout", "connection_reset",
+            "connection_refused", "auth_failure",
+        )}
+        self.cloud_outcomes[context.cell_id] = outcomes
+        settings = context.settings
+        assert settings is not None and self.config.cloud is not None
+        self.events.write(
+            "cell_start", cell_id=context.cell_id, engine=context.engine_name,
+            dimensions=context.dimensions, n_docs=context.n_docs,
+            transport=settings.transport, suites=asdict(self.config.suites),
+            query_topics=self.config.query_topics, memory_observable=False,
+            host_metrics_available=False,
+            cell_wall_clock_minutes=self.config.cloud.cost.cell_wall_clock_minutes,
+        )
+        try:
+            self._check_cloud_budget(context)
+            engine.prepare()
+            ready = engine.start()
+            self._cloud_health(context, engine, "before_load")
+            context.phase = "load"
+            load_stats = engine.load(iter_rows(artifacts, self.config.batch_size))
+            self.events.write(
+                "load_complete", cell_id=context.cell_id, ready_seconds=ready,
+                load_seconds=load_stats.seconds, rows=load_stats.rows,
+                rows_per_second=(load_stats.rows / load_stats.seconds if load_stats.seconds else None),
+                index_seconds=0.0, time_to_queryable_seconds=load_stats.seconds,
+                disk_bytes=None, load_details=load_stats.details,
+                memory_observable=False,
+            )
+            self.events.write("engine_versions", cell_id=context.cell_id, versions=engine.version())
+            loaded_health = self._cloud_health(context, engine, "after_load")
+            if not loaded_health.healthy or loaded_health.row_count_correct is False:
+                raise RuntimeError(f"loaded-row health gate failed: {asdict(loaded_health)}")
+
+            if self.config.measurement_state == "steady":
+                self.events.write(
+                    "cloud_steady_protocol", cell_id=context.cell_id,
+                    quiescence="fixed settle plus health probes",
+                    restart="skipped: operator does not control managed lifecycle",
+                    analyze="skipped: unavailable", warmup="full selected-suite pass discarded",
+                    fully_honored=False,
+                )
+                settle_started = time.monotonic()
+                while time.monotonic() - settle_started < self.config.settle_seconds:
+                    self._check_cloud_budget(context)
+                    time.sleep(min(1.0, self.config.settle_seconds))
+                self._warmup(context, engine, artifacts, sampler)
+            else:
+                self.events.write(
+                    "cloud_cold_open_skipped", cell_id=context.cell_id,
+                    reason="managed instance lifecycle is not controlled by the harness",
+                )
+
+            if self.config.suites.vector:
+                assert truth_path is not None
+                self._cloud_health(context, engine, "before_vector_suite")
+                self._suite(context, engine, artifacts, truth_path, "pre_churn", sampler)
+                self._cloud_health(context, engine, "after_vector_suite")
+            if self.config.text.enabled and self.config.suites.fts:
+                self._cloud_health(context, engine, "before_fts_suite")
+                self._text_suite(context, engine, artifacts, sampler)
+                self._cloud_health(context, engine, "after_fts_suite")
+            if self.config.text.enabled and self.config.suites.hybrid:
+                self._cloud_health(context, engine, "before_hybrid_suite")
+                self._hybrid_suite(context, engine, artifacts, sampler)
+                self._cloud_health(context, engine, "after_hybrid_suite")
+            final_health = self._cloud_health(context, engine, "after_cell")
+            self.events.write(
+                "cell_complete", cell_id=context.cell_id,
+                outcome="ok" if final_health.healthy else "server_error",
+                outcome_classification_breakdown=outcomes,
+                restart_events=engine.reauthentication_count,
+                row_count_correct=final_health.row_count_correct,
+                memory_observable=False,
+            )
+        except BaseException as error:
+            classification = (error.classification if isinstance(error, CloudQueryError)
+                              else ("client_timeout" if isinstance(error, TimeoutError)
+                                    else "server_error"))
+            outcomes[classification] += 1
+            probe = engine.health_probe(context.n_docs if engine.expected_rows is not None else None)
+            self.events.write(
+                "cloud_health", cell_id=context.cell_id, boundary="cell_failure", **asdict(probe)
+            )
+            self.events.write(
+                "cell_complete", cell_id=context.cell_id, outcome=classification,
+                error=str(error), traceback=traceback.format_exc(),
+                failure_phase=_failure_phase(context.phase),
+                outcome_classification_breakdown=outcomes,
+                restart_events=engine.reauthentication_count,
+                row_count_correct=probe.row_count_correct, memory_observable=False,
+            )
+            if "budget exhausted" in str(error):
+                self.stop_requested = True
+        finally:
+            engine.stop()
+
     def _run_cell(
         self, context: CellContext, artifacts: DataArtifacts, truth_path: Path | None
     ) -> None:
         context.directory.mkdir(parents=True, exist_ok=True)
         engine = self._engine(context)
+        if not isinstance(engine, LocalEngine):
+            raise TypeError("local cell requires LocalEngine")
         sampler = MemorySampler(
             context.directory / "memory.csv", engine.process_roots, lambda: context.phase,
             groups=engine.memory_process_groups,
@@ -442,7 +759,7 @@ class BenchmarkRunner:
                 if cleanup:
                     cleanup()
 
-    def _steady_protocol(self, context: CellContext, engine: Engine,
+    def _steady_protocol(self, context: CellContext, engine: LocalEngine,
                          artifacts: DataArtifacts, sampler: MemorySampler) -> None:
         """Wait for stability, cold-restart, and discard one complete warm-up pass."""
         started = time.monotonic()
@@ -604,6 +921,7 @@ class BenchmarkRunner:
             tenant = tenant_name(selectivity)
             for ef in self.config.ef_values:
                 for mode in modes:
+                    outcomes_before = self._cloud_outcome_snapshot(context)
                     suite_id = f"{context.cell_id}:{label}:s{selectivity}:ef{ef}:{mode}"
                     context.phase = f"{label}:s{selectivity}:ef{ef}:{mode}:explain"
                     plan = engine.explain(queries[0], tenant, self.config.k, ef, mode)
@@ -618,7 +936,19 @@ class BenchmarkRunner:
                     sampler.sample_now()
                     result_counts: list[int] = []
                     for query_index, vector in enumerate(queries):
-                        ids, wall = engine.query(vector, tenant, self.config.k, ef, mode)
+                        query_fields: dict[str, object] = {
+                            "suite_id": suite_id, "label": label, "selectivity": selectivity,
+                            "ef": ef, "mode": mode, "query_index": query_index,
+                        }
+                        response = self._cloud_query_call(
+                            context, engine, "query", query_fields,
+                            lambda: engine.query(
+                                vector, tenant, self.config.k, ef, mode
+                            ),
+                        )
+                        if response is None:
+                            continue
+                        ids, wall = response
                         recall = recall_at_k(ids, exact[query_index], self.config.k)
                         underfill = len(ids) < self.config.k
                         latencies.append(wall)
@@ -629,8 +959,10 @@ class BenchmarkRunner:
                                            label=label, selectivity=selectivity, ef=ef, mode=mode,
                                            query_index=query_index, latency_seconds=wall,
                                            recall_at_10=recall, result_count=len(ids),
-                                           underfill=underfill, source_ids=ids)
+                                           underfill=underfill, source_ids=ids, outcome="success")
                     sampler.sample_now()
+                    if not latencies:
+                        raise RuntimeError(f"suite {suite_id} had no successful queries")
                     self.events.write("suite_complete", cell_id=context.cell_id, suite_id=suite_id,
                                       label=label, tier=tenant or "unfiltered",
                                       selectivity=selectivity, ef=ef, mode=mode,
@@ -641,7 +973,10 @@ class BenchmarkRunner:
                                       underfill=underfills,
                                       underfill_percent=100 * underfills / len(latencies),
                                       mean_result_count=float(np.mean(result_counts)),
-                                      plan=plan, plan_uses_index=uses_index)
+                                      plan=plan, plan_uses_index=uses_index,
+                                      outcome_classification_breakdown=self._cloud_outcome_delta(
+                                          context, outcomes_before
+                                      ))
 
     def _text_relevance(self, clusters: np.ndarray, eligible: np.ndarray,
                         relevant_count: int, query_cluster: int,
@@ -662,6 +997,7 @@ class BenchmarkRunner:
         document_clusters = np.load(artifacts.document_clusters, mmap_mode="r")
         tenants = np.load(artifacts.tenants, mmap_mode="r")
         for selectivity in self.config.selectivities:
+            outcomes_before = self._cloud_outcome_snapshot(context)
             query_texts, _, query_clusters = text_queries_for_tier(
                 artifacts, self.config.selectivities, selectivity
             )
@@ -690,7 +1026,17 @@ class BenchmarkRunner:
             sampler.sample_now()
             for query_index, encoded_query in enumerate(query_texts):
                 text_query = bytes(encoded_query).decode("ascii")
-                ids, wall = engine.text_query(text_query, tenant, self.config.k)
+                query_fields = {"suite_id": suite_id, "selectivity": selectivity,
+                                "query_index": query_index, "text_query": text_query}
+                response = self._cloud_query_call(
+                    context, engine, "fts_query", query_fields,
+                    lambda: engine.text_query(
+                        text_query, tenant, self.config.k
+                    ),
+                )
+                if response is None:
+                    continue
+                ids, wall = response
                 query_cluster = int(query_clusters[query_index])
                 observed, ideal = self._text_relevance(
                     document_clusters, eligible, int(relevant_counts[query_cluster]),
@@ -708,8 +1054,11 @@ class BenchmarkRunner:
                     text_query=text_query, latency_seconds=wall, ndcg_at_10=ndcg,
                     result_count=len(ids), underfill=underfill, source_ids=ids,
                     eligible_relevant_pool_size=relevant_pool_sizes[query_index],
+                    outcome="success",
                 )
             sampler.sample_now()
+            if not latencies:
+                raise RuntimeError(f"suite {suite_id} had no successful queries")
             self.events.write(
                 "fts_suite_complete", cell_id=context.cell_id, suite_id=suite_id,
                 tier=tenant or "unfiltered", selectivity=selectivity,
@@ -725,6 +1074,9 @@ class BenchmarkRunner:
                 max_eligible_relevant_pool_size=max(relevant_pool_sizes),
                 surrealdb_score_zero_issue=bool(
                     getattr(engine, "text_score_zero_detected", False)
+                ),
+                outcome_classification_breakdown=self._cloud_outcome_delta(
+                    context, outcomes_before
                 ),
             )
 
@@ -748,6 +1100,7 @@ class BenchmarkRunner:
             )
             relevant_pool_sizes = [int(relevant_counts[int(cluster)]) for cluster in query_clusters]
             for ef in self.config.ef_values:
+                outcomes_before = self._cloud_outcome_snapshot(context)
                 suite_id = f"{context.cell_id}:hybrid_suite:s{selectivity}:ef{ef}"
                 first_query = bytes(query_texts[0]).decode("ascii")
                 context.phase = f"hybrid_suite:s{selectivity}:ef{ef}:explain"
@@ -770,10 +1123,20 @@ class BenchmarkRunner:
                 sampler.sample_now()
                 for query_index, vector in enumerate(vectors):
                     text_query = bytes(query_texts[query_index]).decode("ascii")
-                    ids, wall = engine.hybrid_query(
-                        vector, text_query, tenant, self.config.k, ef,
-                        self.config.text.fts_candidates, self.config.text.rrf_k,
+                    query_fields = {
+                        "suite_id": suite_id, "selectivity": selectivity, "ef": ef,
+                        "query_index": query_index, "text_query": text_query,
+                    }
+                    response = self._cloud_query_call(
+                        context, engine, "hybrid_query", query_fields,
+                        lambda: engine.hybrid_query(
+                            vector, text_query, tenant, self.config.k, ef,
+                            self.config.text.fts_candidates, self.config.text.rrf_k,
+                        ),
                     )
+                    if response is None:
+                        continue
+                    ids, wall = response
                     query_cluster = int(query_clusters[query_index])
                     observed, ideal = self._text_relevance(
                         document_clusters, eligible, int(relevant_counts[query_cluster]),
@@ -791,8 +1154,11 @@ class BenchmarkRunner:
                         text_query=text_query, latency_seconds=wall, ndcg_at_10=ndcg,
                         result_count=len(ids), underfill=underfill, source_ids=ids,
                         eligible_relevant_pool_size=relevant_pool_sizes[query_index],
+                        outcome="success",
                     )
                 sampler.sample_now()
+                if not latencies:
+                    raise RuntimeError(f"suite {suite_id} had no successful queries")
                 self.events.write(
                     "hybrid_suite_complete", cell_id=context.cell_id, suite_id=suite_id,
                     tier=tenant or "unfiltered", selectivity=selectivity, ef=ef,
@@ -811,6 +1177,9 @@ class BenchmarkRunner:
                     max_eligible_relevant_pool_size=max(relevant_pool_sizes),
                     surrealdb_score_zero_issue=bool(
                         getattr(engine, "text_score_zero_detected", False)
+                    ),
+                    outcome_classification_breakdown=self._cloud_outcome_delta(
+                        context, outcomes_before
                     ),
                 )
 
@@ -932,6 +1301,9 @@ class BenchmarkRunner:
                 np.take_along_axis(candidate_ids, take, axis=1))
 
 
-def run_benchmark(config: BenchmarkConfig, output: Path, engines: Sequence[str]) -> None:
+def run_benchmark(config: BenchmarkConfig, output: Path, engines: Sequence[str], *,
+                  yes_i_accept_cost: bool = False, resume: bool = False,
+                  dry_run: bool = False) -> None:
     """Public entry point for CLI and tests."""
-    BenchmarkRunner(config, output, engines).run()
+    BenchmarkRunner(config, output, engines, yes_i_accept_cost=yes_i_accept_cost,
+                    resume=resume, dry_run=dry_run).run()
