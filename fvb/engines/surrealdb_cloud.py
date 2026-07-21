@@ -289,7 +289,14 @@ class SurrealDBCloudEngine(Engine):
             raise CloudQueryError(classify_cloud_error(error), error) from error
 
     def discover_payload_limit(self, maximum: int = 8 * 1024 * 1024) -> int:
-        """Empirically find a conservative request ceiling using read-only padded queries."""
+        """Empirically find a conservative request ceiling using read-only padded queries.
+
+        Probe through `_sql`, the same call path the loader uses, rather than `_rpc`. The two
+        differ on HTTP: `_rpc` posts to /rpc and `_sql` posts to /sql, and those endpoints have
+        different documented body limits (4 MiB and 1 MiB). Probing the wrong one sizes batches
+        against a ceiling the loader cannot actually use, producing 413s mid-load. On WebSocket
+        both route through the same socket, which is why this only bites HTTP transport.
+        """
         if self._rpc_override is not None:
             # Fake transports can model a limit by rejecting padded queries.
             maximum = min(maximum, 1024 * 1024)
@@ -298,7 +305,7 @@ class SurrealDBCloudEngine(Engine):
         while size <= maximum:
             query = "RETURN 1; /*" + ("p" * max(0, size - 32)) + "*/"
             try:
-                self._rpc(query)
+                self._sql(query.encode())
             except CloudQueryError as error:
                 if error.classification in {"auth_failure", "connection_refused", "connection_reset",
                                             "client_timeout"}:
