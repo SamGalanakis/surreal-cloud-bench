@@ -60,6 +60,7 @@ class EngineConfig:
     api_key_header: str = "x-api-key"
     namespace: str = "fvb"
     database: str = "bench"
+    load_workers: int = 1
 
 
 @dataclass(frozen=True)
@@ -165,7 +166,7 @@ def _engine(name: str, raw: Any, defaults: dict[str, Any] | None = None) -> Engi
     allowed_keys = {
         "mode", "image", "version", "binary", "storage", "transport", "endpoint_env",
         "auth_mode", "auth_level", "token_env", "user_env", "password_env", "api_key_env",
-        "api_key_header", "namespace", "database",
+        "api_key_header", "namespace", "database", "load_workers",
     }
     unknown = set(values) - allowed_keys
     if unknown:
@@ -202,6 +203,8 @@ def _engine(name: str, raw: Any, defaults: dict[str, Any] | None = None) -> Engi
                 raise ValueError("userpass auth requires user_env and password_env")
             if auth_mode == "api_key" and not values.get("api_key_env"):
                 raise ValueError("api_key auth requires engines.surrealdb_cloud.api_key_env")
+            if int(values.get("load_workers", 1)) < 1:
+                raise ValueError("engines.surrealdb_cloud.load_workers must be >= 1")
             if values.get("auth_level", "database") not in {"root", "namespace", "database"}:
                 raise ValueError("engines.surrealdb_cloud.auth_level must be root, namespace, or database")
     elif "storage" in values or "transport" in values:
@@ -214,7 +217,8 @@ def _engine(name: str, raw: Any, defaults: dict[str, Any] | None = None) -> Engi
                         password_env=values.get("password_env"), api_key_env=values.get("api_key_env"),
                         api_key_header=values.get("api_key_header", "x-api-key"),
                         namespace=values.get("namespace", "fvb"),
-                        database=values.get("database", "bench"))
+                        database=values.get("database", "bench"),
+                        load_workers=int(values.get("load_workers", 1)))
 
 
 def _engine_matrix(name: str, raw: Any) -> tuple[EngineConfig, ...]:

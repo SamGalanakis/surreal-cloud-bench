@@ -33,17 +33,18 @@ engines:
     auth_level: root
     user_env: SURREAL_CLOUD_USER
     password_env: SURREAL_CLOUD_PASSWORD
+    load_workers: 6
     namespace: fvb
     database: bench
 cloud:
   instance:
     provider_region: AWS EU West (Ireland)
-    instance_type: xlarge
-    declared_vcpus: 4
-    declared_ram_gib: 16
+    instance_type: 4xlarge
+    declared_vcpus: 16
+    declared_ram_gib: 64
     compute_node_count: 1
     plan: Start
-    hourly_rate_usd: 0
+    hourly_rate_usd: 2.409
   cost:
     estimated_cell_minutes: 15
     spend_threshold_usd: 1

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
+import threading
 import time
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Iterable, Sequence, cast
@@ -247,6 +249,22 @@ class SurrealDBCloudEngine(Engine):
         except BaseException as error:
             raise CloudQueryError(classify_cloud_error(error), error) from error
 
+    def _sql_with_client(self, client: httpx.Client, body: bytes) -> None:
+        """POST one /sql body on a caller-owned client, so load workers stay independent."""
+        try:
+            response = client.post(f"{self.endpoint}/sql", headers={
+                **self._base_headers(), "content-type": "text/plain",
+            }, content=body, timeout=self._request_timeout())
+            response.raise_for_status()
+            statements = cast(list[dict[str, object]], response.json())
+            for statement in statements:
+                if statement.get("status") != "OK":
+                    raise RuntimeError(f"SurrealDB statement failed: {statement}")
+        except CloudQueryError:
+            raise
+        except BaseException as error:
+            raise CloudQueryError(classify_cloud_error(error), error) from error
+
     def _sql(self, body: bytes) -> None:
         if self.settings.transport == "ws" or self._rpc_override is not None:
             self._rpc(body.decode())
@@ -308,9 +326,18 @@ class SurrealDBCloudEngine(Engine):
         """
         self._rpc(schema)
         started = time.perf_counter()
+        workers = max(1, self.settings.load_workers)
         count = max_rows_used = max_bytes_used = 0
         adaptations: list[dict[str, int]] = []
-        for batch in rows:
+        totals = threading.Lock()
+
+        def load_batch(client: httpx.Client | None, batch: Sequence[Row]) -> None:
+            """Load one batch sequentially, halving the failing chunk on a size rejection.
+
+            A None client uses the engine's configured transport (WS, or a fake transport
+            in tests); a supplied client is one worker's own independent HTTP connection.
+            """
+            nonlocal count, max_rows_used, max_bytes_used
             offset = 0
             max_rows = len(batch)
             while offset < len(batch):
@@ -319,28 +346,67 @@ class SurrealDBCloudEngine(Engine):
                     chunk, len(chunk), self.payload_limit_bytes
                 )))
                 try:
-                    self._sql(body)
-                    count += body_rows
+                    if client is None:
+                        self._sql(body)
+                    else:
+                        self._sql_with_client(client, body)
+                    with totals:
+                        count += body_rows
+                        max_rows_used = max(max_rows_used, body_rows)
+                        max_bytes_used = max(max_bytes_used, len(body))
                     offset += body_rows
-                    max_rows_used = max(max_rows_used, body_rows)
-                    max_bytes_used = max(max_bytes_used, len(body))
                 except CloudQueryError as error:
                     if error.classification != "server_error" or body_rows <= 1:
                         raise
                     previous = max_rows
                     max_rows = max(1, body_rows // 2)
-                    adaptations.append({"from_rows": previous, "to_rows": max_rows})
+                    with totals:
+                        adaptations.append({"from_rows": previous, "to_rows": max_rows})
+
+        if workers == 1 or self._rpc_override is not None:
+            # Preserve the single-connection path exactly, including WS and fake transports.
+            for batch in rows:
+                load_batch(None, batch)
+        else:
+            # Loading is bound by server-side index insertion, not transport, so independent
+            # HTTP connections parallelise it. Queries still use the configured transport.
+            headers, auth = self._credentials()
+            clients = [httpx.Client(timeout=self.timeout, auth=auth, headers=headers)
+                       for _ in range(workers)]
+            try:
+                with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+                    pending: set[concurrent.futures.Future[None]] = set()
+                    for index, batch in enumerate(rows):
+                        # Bound in-flight work so a 1M-row corpus is never fully materialised.
+                        if len(pending) >= workers * 2:
+                            done, pending = concurrent.futures.wait(
+                                pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                            for future in done:
+                                future.result()
+                        pending.add(pool.submit(load_batch, clients[index % workers], batch))
+                    for future in concurrent.futures.as_completed(pending):
+                        future.result()
+            finally:
+                for client in clients:
+                    client.close()
+
         self.expected_rows = count
         return PhaseStats(time.perf_counter() - started, count, 0, {
             "index_maintained_during_load": True,
             "text_index_maintained_during_load": self.text.enabled,
             "transport": self.settings.transport,
-            "load_workers": 1,
+            "load_transport": "http" if workers > 1 else self.settings.transport,
+            "load_workers": workers,
             "empirical_payload_limit_bytes": self.payload_limit_bytes,
             "max_request_rows": max_rows_used,
             "max_request_bytes": max_bytes_used,
             "adaptations": adaptations,
-            "fairness_divergence": "Cloud payload-bound sequential batches; schema and rows unchanged",
+            "fairness_divergence": (
+                f"Cloud payload-bound batches across {workers} concurrent HTTP writers; "
+                "schema, rows, and index-during-load semantics unchanged"
+                if workers > 1 else
+                "Cloud payload-bound sequential batches; schema and rows unchanged"
+            ),
         })
 
     def build_index(self) -> PhaseStats:

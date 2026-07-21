@@ -183,3 +183,35 @@ def test_cloud_report_replaces_memory_chart_with_health_panel(tmp_path: Path) ->
     generate_report(tmp_path)
     assert (tmp_path / "charts" / "cloud-failure-health-panel.svg").exists()
     assert not (tmp_path / "charts" / "memory-vs-scale-d64.svg").exists()
+
+
+def test_parallel_load_writes_every_row_exactly_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Concurrency must not drop or duplicate rows: the corpus is the benchmark's ground truth.
+    settings = EngineConfig(mode="cloud", transport="ws", endpoint_env="TEST_ENDPOINT",
+                            auth_mode="bearer", token_env="TEST_TOKEN", load_workers=6)
+    engine = SurrealDBCloudEngine(Path("."), 4, 2, 0, settings, TextConfig(False, 40, 60))
+    engine.endpoint = "http://injected"
+    engine.payload_limit_bytes = 1024 * 1024
+    monkeypatch.setenv("TEST_TOKEN", "token")
+    monkeypatch.setattr(engine, "_rpc", lambda *a, **k: [])
+
+    seen: list[int] = []
+    lock = __import__("threading").Lock()
+
+    def record(_client: object, body: bytes) -> None:
+        text = body.decode()
+        with lock:
+            for row_id in range(500):
+                if f'"source_id":{row_id},' in text or f'"source_id":{row_id}}}' in text:
+                    seen.append(row_id)
+
+    monkeypatch.setattr(engine, "_sql_with_client", record)
+    vector = np.zeros(4, dtype=np.float32)
+    batches = [[(i, "tenant_background", vector) for i in range(start, start + 50)]
+               for start in range(0, 500, 50)]
+    stats = engine.load(batches)
+
+    assert stats.rows == 500
+    assert sorted(seen) == list(range(500)), "rows were dropped or duplicated under concurrency"
+    assert stats.details is not None
+    assert stats.details["load_workers"] == 6
