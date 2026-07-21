@@ -156,7 +156,11 @@ class SurrealDBCloudEngine(Engine):
         if not probe.healthy:
             raise CloudQueryError(classify_cloud_error(RuntimeError(probe.error or "preflight failed")),
                                   f"Cloud credential/connectivity preflight failed: {probe.error}")
-        self.payload_limit_bytes = self.discover_payload_limit()
+        discovered = self.discover_payload_limit()
+        # An operator cap isolates 'dies from large request bodies' from 'dies from
+        # cumulative ingest volume'; it can only lower the empirical ceiling.
+        cap = self.settings.max_request_bytes
+        self.payload_limit_bytes = min(discovered, cap) if cap else discovered
         return time.perf_counter() - started
 
     def stop(self) -> None:

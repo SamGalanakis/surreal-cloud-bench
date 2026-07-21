@@ -34,6 +34,7 @@ engines:
     user_env: SURREAL_CLOUD_USER
     password_env: SURREAL_CLOUD_PASSWORD
     load_workers: 1
+    max_request_bytes: 524288
     namespace: fvb
     database: bench
 cloud:

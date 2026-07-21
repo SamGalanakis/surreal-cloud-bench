@@ -61,6 +61,7 @@ class EngineConfig:
     namespace: str = "fvb"
     database: str = "bench"
     load_workers: int = 1
+    max_request_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -166,7 +167,7 @@ def _engine(name: str, raw: Any, defaults: dict[str, Any] | None = None) -> Engi
     allowed_keys = {
         "mode", "image", "version", "binary", "storage", "transport", "endpoint_env",
         "auth_mode", "auth_level", "token_env", "user_env", "password_env", "api_key_env",
-        "api_key_header", "namespace", "database", "load_workers",
+        "api_key_header", "namespace", "database", "load_workers", "max_request_bytes",
     }
     unknown = set(values) - allowed_keys
     if unknown:
@@ -218,7 +219,9 @@ def _engine(name: str, raw: Any, defaults: dict[str, Any] | None = None) -> Engi
                         api_key_header=values.get("api_key_header", "x-api-key"),
                         namespace=values.get("namespace", "fvb"),
                         database=values.get("database", "bench"),
-                        load_workers=int(values.get("load_workers", 1)))
+                        load_workers=int(values.get("load_workers", 1)),
+                        max_request_bytes=(int(values["max_request_bytes"])
+                                           if values.get("max_request_bytes") else None))
 
 
 def _engine_matrix(name: str, raw: Any) -> tuple[EngineConfig, ...]:

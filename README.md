@@ -6,10 +6,56 @@
 
 # surreal-cloud-bench
 
-> **Cost warning:** the real ladder targets a three-node `4xlarge-scale` deployment. At the
-> declared July 2026 public compute price, that is **$9.213/hour before storage, backups, and
-> transfer**. The example 12-hour ladder estimate is **$110.56 compute-only**. Run the dry-run,
-> inspect its estimate, and pause the instance immediately after collecting evidence.
+> **Cost warning:** runs target a provisioned Cloud instance billed by the hour. The tested
+> `Start` / `4xlarge` single node is **$2.409/hour before storage, backups, and transfer**. Run
+> the dry-run, inspect its estimate, and pause the instance immediately after collecting
+> evidence — a runner wall-clock budget stops the run but cannot stop billing.
+
+## Current result: the 1M corpus cannot be loaded at all
+
+As of 21 July 2026 this benchmark has **not been able to measure queries at 1M × 1024**, because
+no ingestion path we have tried survives long enough to finish loading. Every attempt killed the
+instance, which then restarted.
+
+Instance: `Start` / `4xlarge`, **16 vCPU, 64 GB RAM**, single node, 256 GB storage,
+AWS eu-west-1, SurrealDB **3.2.1** — the largest single-node tier SurrealDB Cloud offers.
+Workload: 1,000,000 rows of `source_id: int`, `tenant: string`,
+`embedding: array<float, 1024>`, with an `HNSW DIMENSION 1024 TYPE F32 DIST COSINE` index and a
+plain index on `tenant`. Raw corpus ≈ 4.2 GB as float32.
+
+| attempt | request bodies | transport | died at | elapsed |
+|---|---|---|---|---|
+| 6 concurrent writers | 6.7 MB | HTTP | 18,875 rows | ~2 min |
+| sequential | 6.7 MB | WebSocket | 114,600 rows | 8 min 32 s |
+| sequential | 512 KB | WebSocket | 83,896 rows | 8 min 52 s |
+
+Customer-visible failure was HTTP 503 or `sent 1011 (internal error) keepalive ping timeout`,
+with the WebSocket session invalidated. After the third attempt the ingress returned
+`upstream connect error` for a period before the instance returned.
+
+What this rules out:
+
+- **Request body size.** A 13× reduction changed nothing; both sequential runs died at
+  essentially the same elapsed time.
+- **Concurrency as root cause.** Sequential loads die too. Concurrency only makes it happen
+  sooner.
+- **Exhausting the provisioned resources.** At failure the dashboard showed roughly **8 GB of
+  64 GB** memory and **1.5–2 of 16 vCPU**. The instance falls over at about an eighth of its
+  memory and a tenth of its compute.
+
+The dashboard's sampling interval is unknown, so a memory spike between samples would be
+invisible. "Died at 8 GB" and "spiked past 64 GB faster than the metric sampled, then OOMed"
+are both consistent with the evidence, and cannot be distinguished without Cloud host logs.
+
+For load rates, the concurrency limit, and the compute-utilisation observation, see
+[docs/cloud-observations.md](docs/cloud-observations.md). For the issue-tracker and
+documentation research behind the analysis, including two open unfixed 3.2.x OOM reports that
+match this signature, see [docs/research-bulk-ingestion.md](docs/research-bulk-ingestion.md).
+
+Measured dead ends, so they are not re-tried: the `/import` endpoint (296 rows/s against 217
+sequential — `OPTION IMPORT` does **not** disable index maintenance in the 3.2 source), and
+loading bare then building the index afterwards (93 rows/s effective, worse). Untried and
+recommended next: array-form `INSERT` with `RETURN NONE`, then DiskANN.
 
 This private repository applies the published `filtered-vector-bench` battery to SurrealDB Cloud.
 It exists because the vendor answered sizing questions by recommending that users run indicative
