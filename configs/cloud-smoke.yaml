@@ -29,16 +29,18 @@ engines:
     mode: cloud
     transport: ws
     endpoint_env: SURREAL_CLOUD_ENDPOINT
-    auth_mode: bearer
-    token_env: SURREAL_CLOUD_TOKEN
+    auth_mode: userpass
+    auth_level: root
+    user_env: SURREAL_CLOUD_USER
+    password_env: SURREAL_CLOUD_PASSWORD
     namespace: fvb
     database: bench
 cloud:
   instance:
     provider_region: AWS EU West (Ireland)
-    instance_type: free
-    declared_vcpus: 0.25
-    declared_ram_gib: 1
+    instance_type: xlarge
+    declared_vcpus: 4
+    declared_ram_gib: 16
     compute_node_count: 1
     plan: Start
     hourly_rate_usd: 0
