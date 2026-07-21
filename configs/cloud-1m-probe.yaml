@@ -29,22 +29,24 @@ engines:
     mode: cloud
     transport: ws
     endpoint_env: SURREAL_CLOUD_ENDPOINT
-    auth_mode: bearer
-    token_env: SURREAL_CLOUD_TOKEN
+    auth_mode: userpass
+    auth_level: root
+    user_env: SURREAL_CLOUD_USER
+    password_env: SURREAL_CLOUD_PASSWORD
     namespace: fvb
     database: bench
 cloud:
   instance:
     provider_region: AWS EU West (Ireland)
-    instance_type: 4xlarge-scale
+    instance_type: 4xlarge
     declared_vcpus: 16
     declared_ram_gib: 64
-    compute_node_count: 3
-    plan: Scale
-    hourly_rate_usd: 9.213
+    compute_node_count: 1
+    plan: Start
+    hourly_rate_usd: 2.409
   cost:
     estimated_cell_minutes: 240
     spend_threshold_usd: 25
-    acknowledged: false
-    run_wall_clock_minutes: 300
-    cell_wall_clock_minutes: 270
+    acknowledged: true
+    run_wall_clock_minutes: 720
+    cell_wall_clock_minutes: 690
