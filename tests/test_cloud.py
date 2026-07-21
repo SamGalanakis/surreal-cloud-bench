@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -130,6 +131,15 @@ def test_cloud_secrets_are_environment_only(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("TEST_TOKEN", "secret-from-environment")
     headers, _ = engine._credentials()
     assert headers["authorization"] == "Bearer secret-from-environment"
+
+
+def test_cloud_request_timeout_obeys_hard_deadline() -> None:
+    engine = SurrealDBCloudEngine(Path("."), 64, 120, 0, _settings(), _text(),
+                                  rpc_override=lambda sql, variables: [])
+    engine.set_deadline(time.monotonic() - 0.01)
+    with pytest.raises(CloudQueryError, match="wall-clock budget exhausted") as caught:
+        engine._request_timeout()
+    assert caught.value.classification == "client_timeout"
 
 
 def test_cloud_report_replaces_memory_chart_with_health_panel(tmp_path: Path) -> None:

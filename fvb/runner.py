@@ -344,8 +344,10 @@ class BenchmarkRunner:
                             break
                         if context.engine_name == "surrealdb_cloud":
                             assert self.config.cloud is not None
-                            context.deadline = time.monotonic() + (
-                                self.config.cloud.cost.cell_wall_clock_minutes * 60
+                            context.deadline = min(
+                                time.monotonic() + self.config.cloud.cost.cell_wall_clock_minutes * 60,
+                                self.started_monotonic +
+                                self.config.cloud.cost.run_wall_clock_minutes * 60,
                             )
                             self._run_cloud_cell(context, artifacts, truth)
                         else:
@@ -365,6 +367,8 @@ class BenchmarkRunner:
                               self.config.scales[0], self.output / "preflight", settings=settings)
         engine = self._engine(context)
         assert isinstance(engine, SurrealDBCloudEngine)
+        if context.deadline is not None:
+            engine.set_deadline(context.deadline)
         started = time.perf_counter()
         try:
             ready = engine.start()
@@ -495,6 +499,8 @@ class BenchmarkRunner:
         context.directory.mkdir(parents=True, exist_ok=True)
         engine = self._engine(context)
         assert isinstance(engine, SurrealDBCloudEngine)
+        if context.deadline is not None:
+            engine.set_deadline(context.deadline)
         sampler = cast(MemorySampler, NullSampler())
         outcomes = {name: 0 for name in (
             "success", "server_error", "client_timeout", "connection_reset",

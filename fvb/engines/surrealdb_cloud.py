@@ -101,9 +101,21 @@ class SurrealDBCloudEngine(Engine):
         self.load_max_rows = 1
         self.reauthentication_count = 0
         self.expected_rows: int | None = None
+        self.deadline: float | None = None
 
     def managed(self) -> bool:
         return True
+
+    def set_deadline(self, deadline: float) -> None:
+        self.deadline = deadline
+
+    def _request_timeout(self) -> float:
+        if self.deadline is None:
+            return float(self.timeout)
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise CloudQueryError("client_timeout", "hard Cloud cell/run wall-clock budget exhausted")
+        return max(0.05, min(float(self.timeout), remaining))
 
     def _credentials(self) -> tuple[dict[str, str], httpx.BasicAuth | None]:
         mode = self.settings.auth_mode
@@ -176,7 +188,7 @@ class SurrealDBCloudEngine(Engine):
         if self._ws is None:
             headers, _ = self._credentials()
             self._ws = connect(self._ws_url(), subprotocols=[Subprotocol("json")],
-                               additional_headers=headers, open_timeout=self.timeout,
+                               additional_headers=headers, open_timeout=self._request_timeout(),
                                close_timeout=5, max_size=None)
             if self.settings.auth_mode == "userpass":
                 user = _required_env(self.settings.user_env, "user name")
@@ -190,19 +202,27 @@ class SurrealDBCloudEngine(Engine):
                         signin["database"] = self.settings.database
                 self._ws.send(json.dumps({"id": "signin", "method": "signin",
                                           "params": [signin]}))
-                self._checked_payload(cast(dict[str, Any], json.loads(self._ws.recv(timeout=self.timeout))))
+                self._checked_payload(cast(dict[str, Any], json.loads(
+                    self._ws.recv(timeout=self._request_timeout())
+                )))
             elif self.settings.auth_mode == "bearer":
                 token = _required_env(self.settings.token_env, "bearer token")
                 self._ws.send(json.dumps({"id": "authenticate", "method": "authenticate",
                                           "params": [token]}))
-                self._checked_payload(cast(dict[str, Any], json.loads(self._ws.recv(timeout=self.timeout))))
+                self._checked_payload(cast(dict[str, Any], json.loads(
+                    self._ws.recv(timeout=self._request_timeout())
+                )))
             self._ws.send(json.dumps({"id": "use", "method": "use", "params": [
                 self.settings.namespace, self.settings.database,
             ]}))
-            self._checked_payload(cast(dict[str, Any], json.loads(self._ws.recv(timeout=self.timeout))))
+            self._checked_payload(cast(dict[str, Any], json.loads(
+                self._ws.recv(timeout=self._request_timeout())
+            )))
             self._ws_authenticated = True
         self._ws.send(json.dumps({"id": 1, "method": method, "params": params}))
-        return self._checked_payload(cast(dict[str, Any], json.loads(self._ws.recv(timeout=self.timeout))))
+        return self._checked_payload(cast(dict[str, Any], json.loads(
+            self._ws.recv(timeout=self._request_timeout())
+        )))
 
     def _rpc(self, sql: str, variables: dict[str, object] | None = None) -> list[dict[str, object]]:
         try:
@@ -214,7 +234,7 @@ class SurrealDBCloudEngine(Engine):
                 assert self._client is not None
                 response = self._client.post(f"{self.endpoint}/rpc", headers=self._base_headers(), json={
                     "id": 1, "method": "query", "params": [sql, variables or {}],
-                })
+                }, timeout=self._request_timeout())
                 response.raise_for_status()
                 result = self._checked_payload(cast(dict[str, Any], response.json()))
             statements = cast(list[dict[str, object]], result)
@@ -235,7 +255,7 @@ class SurrealDBCloudEngine(Engine):
             assert self._client is not None
             response = self._client.post(f"{self.endpoint}/sql", headers={
                 **self._base_headers(), "content-type": "text/plain",
-            }, content=body)
+            }, content=body, timeout=self._request_timeout())
             response.raise_for_status()
             statements = cast(list[dict[str, object]], response.json())
             for statement in statements:
@@ -408,7 +428,8 @@ class SurrealDBCloudEngine(Engine):
             return {"surrealdb": "fake", "service": "managed", "transport": self.settings.transport}
         try:
             assert self._client is not None
-            response = self._client.get(f"{self.endpoint}/version", headers=self._base_headers())
+            response = self._client.get(f"{self.endpoint}/version", headers=self._base_headers(),
+                                        timeout=self._request_timeout())
             response.raise_for_status()
             version = response.text.strip().strip('"')
         except BaseException as error:
