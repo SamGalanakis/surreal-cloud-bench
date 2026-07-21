@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import time
 from pathlib import Path
@@ -113,14 +114,30 @@ def test_restart_detection_reauthenticates_lost_session(monkeypatch: pytest.Monk
 
 
 def test_cost_estimate_and_ack_gate() -> None:
+    # Derive the expectation from the config rather than hard-coding a dollar amount:
+    # the declared tier is operator-owned and changes whenever the instance is resized.
     config = load_config(Path("configs/cloud-ladder.yaml"))
     runner = BenchmarkRunner(config, Path("/tmp/fvb-cost-test"), ("surrealdb_cloud",))
     estimate = runner.cost_estimate()
     assert estimate is not None
     assert estimate["cell_count"] == 3
-    assert estimate["estimated_total_usd"] == pytest.approx(110.556)
+    def _number(value: object) -> float:
+        assert isinstance(value, (int, float))
+        return float(value)
+
+    expected = (_number(estimate["cell_count"]) * _number(estimate["estimated_cell_minutes"]) / 60
+                * _number(estimate["declared_hourly_rate_usd"]))
+    assert estimate["estimated_total_usd"] == pytest.approx(expected)
+
+    # The acknowledgement gate is a property of the runner, not of the checked-in tier,
+    # so exercise it against an explicitly un-acknowledged copy of the config.
+    assert config.cloud is not None
+    ungated_config = replace(
+        config, cloud=replace(config.cloud, cost=replace(config.cloud.cost, acknowledged=False))
+    )
+    ungated = BenchmarkRunner(ungated_config, Path("/tmp/fvb-cost-test"), ("surrealdb_cloud",))
     with pytest.raises(RuntimeError, match="yes-i-accept-cost"):
-        runner._validate_cost_acceptance(estimate)
+        ungated._validate_cost_acceptance(ungated.cost_estimate())
 
 
 def test_cloud_secrets_are_environment_only(monkeypatch: pytest.MonkeyPatch) -> None:

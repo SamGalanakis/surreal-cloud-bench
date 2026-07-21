@@ -288,7 +288,13 @@ class SurrealDBCloudEngine(Engine):
 
     def load(self, rows: Iterable[Sequence[Row]]) -> PhaseStats:
         """Define the identical schema and adapt inserts below the observed request limit."""
+        # A managed instance has no per-cell data directory, so every cell reuses the same
+        # database and would collide with the previous cell's objects. Reset only this
+        # benchmark's own objects; instance lifecycle is still never touched. Indexes are
+        # removed with the table, but the analyzer is a separate object and must be named.
         schema = f"""
+            REMOVE TABLE IF EXISTS item;
+            REMOVE ANALYZER IF EXISTS fvb_ascii;
             DEFINE TABLE item SCHEMAFULL;
             DEFINE FIELD source_id ON item TYPE int;
             DEFINE FIELD tenant ON item TYPE string;
