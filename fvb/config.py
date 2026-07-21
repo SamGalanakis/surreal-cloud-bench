@@ -1,0 +1,264 @@
+"""Configuration loading and strict validation."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+@dataclass(frozen=True)
+class ChurnConfig:
+    """Optional mixed mutation workload."""
+
+    enabled: bool
+    seconds: int
+    target_ops_per_second: int
+
+
+@dataclass(frozen=True)
+class TextConfig:
+    """Optional full-text and hybrid workload settings."""
+
+    enabled: bool
+    fts_candidates: int
+    rrf_k: int
+    topic_vocabulary_size: int = 60
+    background_vocabulary_size: int = 2000
+
+
+@dataclass(frozen=True)
+class SuiteConfig:
+    """Benchmark suite selection."""
+
+    vector: bool
+    fts: bool
+    hybrid: bool
+
+
+@dataclass(frozen=True)
+class EngineConfig:
+    """Engine launch configuration."""
+
+    mode: str
+    image: str | None = None
+    version: str | None = None
+    binary: str | None = None
+    storage: str = "rocksdb"
+    transport: str = "http"
+
+
+@dataclass(frozen=True)
+class BenchmarkConfig:
+    """Validated benchmark matrix and workload parameters."""
+
+    seed: int
+    measurement_state: str
+    dimensions: tuple[int, ...]
+    scales: tuple[int, ...]
+    selectivities: tuple[float, ...]
+    ef_values: tuple[int, ...]
+    n_queries: int
+    k: int
+    clusters: int
+    cluster_sigma: float
+    batch_size: int
+    settle_seconds: int
+    client_timeout_seconds: int
+    memory_cap_gib: float
+    data_chunk_rows: int
+    ground_truth_batch_rows: int
+    postgres_modes: tuple[str, ...]
+    suites: SuiteConfig
+    query_topics: str
+    text: TextConfig
+    churn: ChurnConfig
+    engines: dict[str, tuple[EngineConfig, ...]]
+
+    @property
+    def memory_cap_bytes(self) -> int:
+        """Return the configured cap in bytes."""
+        return int(self.memory_cap_gib * 1024**3)
+
+    def normalized(self) -> dict[str, Any]:
+        """Return a JSON-serializable normalized representation."""
+        return asdict(self)
+
+    def sha256(self) -> str:
+        """Return the stable hash of the normalized configuration."""
+        raw = json.dumps(self.normalized(), sort_keys=True, separators=(",", ":")).encode()
+        return hashlib.sha256(raw).hexdigest()
+
+
+_TOP_KEYS = {
+    "seed", "dimensions", "scales", "selectivities", "ef_values", "n_queries", "k",
+    "clusters", "cluster_sigma", "batch_size", "settle_seconds", "client_timeout_seconds",
+    "memory_cap_gib", "data_chunk_rows", "ground_truth_batch_rows", "postgres_modes", "churn",
+    "engines", "text", "suites", "query_topics", "measurement_state",
+}
+
+
+def _positive(value: Any, name: str, *, allow_float: bool = False) -> int | float:
+    kind = (int, float) if allow_float else int
+    if isinstance(value, bool) or not isinstance(value, kind) or value <= 0:
+        raise ValueError(f"{name} must be a positive {'number' if allow_float else 'integer'}")
+    return float(value) if allow_float else int(value)
+
+
+def _engine(name: str, raw: Any, defaults: dict[str, Any] | None = None) -> EngineConfig:
+    if not isinstance(raw, dict):
+        raise ValueError(f"engines.{name} must be a mapping")
+    values = {**(defaults or {}), **raw}
+    unknown = set(values) - {"mode", "image", "version", "binary", "storage", "transport"}
+    if unknown:
+        raise ValueError(f"unknown engines.{name} keys: {sorted(unknown)}")
+    mode = values.get("mode")
+    allowed = {"docker", "binary"} if name == "surrealdb" else {"docker", "local"}
+    if mode not in allowed:
+        raise ValueError(f"engines.{name}.mode must be one of {sorted(allowed)}")
+    if mode == "docker" and not values.get("image"):
+        raise ValueError(f"engines.{name}.image is required for Docker mode")
+    storage = values.get("storage", "rocksdb")
+    transport = values.get("transport", "http")
+    if name == "surrealdb":
+        if storage not in {"rocksdb", "tikv"}:
+            raise ValueError("engines.surrealdb.storage must be one of ['rocksdb', 'tikv']")
+        if transport not in {"http", "ws"}:
+            raise ValueError("engines.surrealdb.transport must be one of ['http', 'ws']")
+    elif "storage" in values or "transport" in values:
+        raise ValueError(f"engines.{name} does not support storage or transport")
+    return EngineConfig(mode=mode, image=values.get("image"), version=values.get("version"),
+                        binary=values.get("binary"), storage=storage, transport=transport)
+
+
+def _engine_matrix(name: str, raw: Any) -> tuple[EngineConfig, ...]:
+    """Validate one engine and expand its optional explicit cell variants."""
+    if not isinstance(raw, dict):
+        raise ValueError(f"engines.{name} must be a mapping")
+    variants = raw.get("variants")
+    base = {key: value for key, value in raw.items() if key != "variants"}
+    if variants is None:
+        return (_engine(name, base),)
+    if name != "surrealdb":
+        raise ValueError("only engines.surrealdb supports variants")
+    if not isinstance(variants, list) or not variants:
+        raise ValueError("engines.surrealdb.variants must be a non-empty list")
+    expanded = tuple(_engine(name, variant, base) for variant in variants)
+    identities = [(variant.storage, variant.transport) for variant in expanded]
+    if len(set(identities)) != len(identities):
+        raise ValueError("engines.surrealdb.variants must have unique storage/transport pairs")
+    return expanded
+
+
+def load_config(path: Path) -> BenchmarkConfig:
+    """Load and validate a benchmark YAML file."""
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("configuration root must be a mapping")
+    # Text is optional so pre-extension vector-only configurations keep working unchanged.
+    missing = (_TOP_KEYS - {"text", "suites", "query_topics", "measurement_state"}) - set(raw)
+    unknown = set(raw) - _TOP_KEYS
+    if missing or unknown:
+        raise ValueError(f"configuration keys: missing={sorted(missing)}, unknown={sorted(unknown)}")
+
+    dimensions = tuple(raw["dimensions"])
+    scales = tuple(raw["scales"])
+    selectivities = tuple(float(v) for v in raw["selectivities"])
+    ef_values = tuple(raw["ef_values"])
+    if not dimensions or any(not isinstance(v, int) or v <= 0 for v in dimensions):
+        raise ValueError("dimensions must contain positive integers")
+    if not scales or any(not isinstance(v, int) or v <= 0 for v in scales):
+        raise ValueError("scales must contain positive integers")
+    if tuple(sorted(set(scales))) != scales:
+        raise ValueError("scales must be unique and ascending")
+    if not selectivities or 1.0 not in selectivities or any(v <= 0 or v > 1 for v in selectivities):
+        raise ValueError("selectivities must be in (0, 1] and include 1.0")
+    filtered_sum = sum(v for v in selectivities if v < 1)
+    if filtered_sum >= 1:
+        raise ValueError("filtered selectivities must sum to less than 1 for disjoint tenants")
+    if not ef_values or any(not isinstance(v, int) or v <= 0 for v in ef_values):
+        raise ValueError("ef_values must contain positive integers")
+    if raw["k"] != 10:
+        raise ValueError("k must be 10 because the report contract is recall@10")
+    modes = tuple(raw["postgres_modes"])
+    valid_modes = {"default", "strict_order", "relaxed_order"}
+    if not modes or set(modes) - valid_modes:
+        raise ValueError(f"postgres_modes must be drawn from {sorted(valid_modes)}")
+
+    churn_raw = raw["churn"]
+    if not isinstance(churn_raw, dict) or set(churn_raw) != {
+        "enabled", "seconds", "target_ops_per_second"
+    }:
+        raise ValueError("churn requires enabled, seconds, and target_ops_per_second")
+    if not isinstance(churn_raw["enabled"], bool):
+        raise ValueError("churn.enabled must be boolean")
+    text_raw = raw.get("text", {"enabled": False, "fts_candidates": 40, "rrf_k": 60})
+    text_keys = {
+        "enabled", "fts_candidates", "rrf_k", "topic_vocabulary_size",
+        "background_vocabulary_size",
+    }
+    if not isinstance(text_raw, dict):
+        raise ValueError("text must be a mapping")
+    if set(text_raw) - text_keys:
+        raise ValueError(f"text has unknown keys: {sorted(set(text_raw) - text_keys)}")
+    if not {"enabled", "fts_candidates", "rrf_k"} <= set(text_raw):
+        raise ValueError("text requires enabled, fts_candidates, and rrf_k")
+    if not isinstance(text_raw["enabled"], bool):
+        raise ValueError("text.enabled must be boolean")
+    if int(text_raw.get("topic_vocabulary_size", 60)) < 6:
+        raise ValueError("text.topic_vocabulary_size must be at least 6")
+    suites_raw = raw.get("suites", {"vector": True, "fts": True, "hybrid": True})
+    if not isinstance(suites_raw, dict) or set(suites_raw) != {"vector", "fts", "hybrid"}:
+        raise ValueError("suites requires exactly vector, fts, and hybrid")
+    if any(not isinstance(value, bool) for value in suites_raw.values()):
+        raise ValueError("suites.vector, suites.fts, and suites.hybrid must be boolean")
+    query_topics = raw.get("query_topics", "global")
+    if query_topics not in {"global", "tenant_present"}:
+        raise ValueError("query_topics must be one of ['global', 'tenant_present']")
+    measurement_state = raw.get("measurement_state", "fresh")
+    if measurement_state not in {"fresh", "steady"}:
+        raise ValueError("measurement_state must be one of ['fresh', 'steady']")
+    engines_raw = raw["engines"]
+    if (not isinstance(engines_raw, dict) or not engines_raw or
+            set(engines_raw) - {"surrealdb", "postgres"}):
+        raise ValueError("engines must define one or more of surrealdb and postgres")
+
+    return BenchmarkConfig(
+        seed=int(raw["seed"]), measurement_state=measurement_state,
+        dimensions=dimensions, scales=scales,
+        selectivities=selectivities, ef_values=ef_values,
+        n_queries=int(_positive(raw["n_queries"], "n_queries")),
+        k=int(_positive(raw["k"], "k")), clusters=int(_positive(raw["clusters"], "clusters")),
+        cluster_sigma=float(_positive(raw["cluster_sigma"], "cluster_sigma", allow_float=True)),
+        batch_size=int(_positive(raw["batch_size"], "batch_size")),
+        settle_seconds=int(_positive(raw["settle_seconds"], "settle_seconds")),
+        client_timeout_seconds=int(_positive(raw["client_timeout_seconds"], "client_timeout_seconds")),
+        memory_cap_gib=float(_positive(raw["memory_cap_gib"], "memory_cap_gib", allow_float=True)),
+        data_chunk_rows=int(_positive(raw["data_chunk_rows"], "data_chunk_rows")),
+        ground_truth_batch_rows=int(_positive(raw["ground_truth_batch_rows"], "ground_truth_batch_rows")),
+        postgres_modes=modes,
+        suites=SuiteConfig(
+            vector=suites_raw["vector"], fts=suites_raw["fts"],
+            hybrid=suites_raw["hybrid"],
+        ),
+        query_topics=query_topics,
+        text=TextConfig(
+            enabled=text_raw["enabled"],
+            fts_candidates=int(_positive(text_raw["fts_candidates"], "text.fts_candidates")),
+            rrf_k=int(_positive(text_raw["rrf_k"], "text.rrf_k")),
+            topic_vocabulary_size=int(_positive(
+                text_raw.get("topic_vocabulary_size", 60), "text.topic_vocabulary_size"
+            )),
+            background_vocabulary_size=int(_positive(
+                text_raw.get("background_vocabulary_size", 2000),
+                "text.background_vocabulary_size",
+            )),
+        ),
+        churn=ChurnConfig(churn_raw["enabled"], int(_positive(churn_raw["seconds"], "churn.seconds")),
+                          int(_positive(churn_raw["target_ops_per_second"], "churn.target_ops_per_second"))),
+        engines={name: _engine_matrix(name, value) for name, value in engines_raw.items()},
+    )
