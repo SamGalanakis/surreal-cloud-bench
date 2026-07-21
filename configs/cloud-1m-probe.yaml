@@ -33,7 +33,7 @@ engines:
     auth_level: root
     user_env: SURREAL_CLOUD_USER
     password_env: SURREAL_CLOUD_PASSWORD
-    load_workers: 6
+    load_workers: 1
     namespace: fvb
     database: bench
 cloud:
