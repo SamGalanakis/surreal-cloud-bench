@@ -1,6 +1,8 @@
 # ⚠️ AI-GENERATED · UNVERIFIED
 
-**Everything here — code, results, charts — was written by AI agents and has not been reviewed by a human. Reproduce before you trust it.**
+**Everything here — code, results, numbers — was written and run by AI agents and has not been reviewed by a human. Reproduce before you trust it.**
+
+**This is one machine, one instance, one afternoon. Not a vendor benchmark. If you are from SurrealDB and think this is wrong, you are probably right about something — please open an issue.**
 
 ---
 
@@ -11,7 +13,49 @@
 > the dry-run, inspect its estimate, and pause the instance immediately after collecting
 > evidence — a runner wall-clock budget stops the run but cannot stop billing.
 
-## Current result: the 1M corpus cannot be loaded at all
+## Current result: a very low ingestion ceiling
+
+**One-line summary.** On the largest single-node tier SurrealDB Cloud offers, the largest corpus
+we could load with our schema was **5,000 rows of 1024-dimensional vectors**. At 50,000 the
+instance died after 5,184 rows. Retrieval quality on the one cell that completed was good; the
+instance's ability to stay alive during ingestion was the limiting factor throughout.
+
+### The one configuration that worked
+
+5,000 rows × 1024 dims, HNSW + BM25 indexes, 750 queries, **zero failures**, row count verified.
+
+| suite | selectivity | p50 | p95 | recall@10 / nDCG@10 | mean results |
+|---|---|---:|---:|---:|---:|
+| vector, ef 40 | unfiltered | 33 ms | 37 ms | recall 0.836 | 9.98 |
+| vector, ef 64 | unfiltered | 33 ms | 34 ms | recall 0.874 | 10.0 |
+| vector, ef 40 | 10% | 128 ms | 168 ms | recall 0.906 | 9.82 |
+| vector, ef 64 | 10% | 214 ms | 236 ms | recall 0.972 | 9.82 |
+| vector, ef 40 | 1% | 627 ms | 652 ms | recall 1.000 | 10.0 |
+| full-text | unfiltered | 31 ms | 36 ms | nDCG 0.774 | 7.14 |
+| full-text | 10% | 31 ms | 35 ms | nDCG 0.473 | 3.84 |
+| hybrid, ef 40 | unfiltered | 41 ms | 45 ms | nDCG 0.977 | 10.0 |
+| hybrid, ef 40 | 1% | 542 ms | 597 ms | nDCG 0.996 | 10.0 |
+
+Two things stand out. Recall is **good and improves as filters narrow** — 0.836 unfiltered rising
+to 1.000 at 1% — with no underfill. And latency degrades sharply in the same direction: 33 ms
+unfiltered to 627 ms at 1% selectivity, a 19× penalty on five thousand rows. For context, in the
+self-hosted runs PostgreSQL + pgvector served 1,000,000 rows at 3.7–10 ms p50, though at
+materially worse recall on its default build parameters.
+
+### Where it stops
+
+| corpus | schema | outcome |
+|---|---|---|
+| 5,000 | HNSW + BM25 | **completed**, 750 queries, no failures |
+| 50,000 | HNSW + BM25 | died during load at **5,184 rows**, 129 s |
+| 1,000,000 | HNSW only | died during load at 84k–115k rows (three attempts) |
+| 1,000,000 | no vector index | reached 140,040 rows with no failure; **stopped deliberately**, not completed |
+
+Adding a BM25 index alongside HNSW drops the failure point by roughly 20×. The no-index run was
+halted by choice once it had passed every indexed failure point, so it does not establish that a
+million plain rows load successfully — only that it got considerably further.
+
+### The 1M attempts in detail
 
 As of 21 July 2026 this benchmark has **not been able to measure queries at 1M × 1024**, because
 no ingestion path we have tried survives long enough to finish loading. Every attempt killed the

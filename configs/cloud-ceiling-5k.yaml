@@ -1,0 +1,54 @@
+seed: 20250308
+measurement_state: fresh
+dimensions: [1024]
+scales: [5000]
+selectivities: [1.0, 0.1, 0.01]
+ef_values: [40, 64]
+n_queries: 50
+k: 10
+clusters: 50
+cluster_sigma: 0.12
+batch_size: 200
+settle_seconds: 120
+client_timeout_seconds: 120
+memory_cap_gib: 48
+data_chunk_rows: 10000
+ground_truth_batch_rows: 50000
+postgres_modes: [default]
+suites: {vector: true, fts: true, hybrid: true}
+query_topics: tenant_present
+text:
+  enabled: true
+  fts_candidates: 40
+  rrf_k: 60
+  topic_vocabulary_size: 60
+  background_vocabulary_size: 2000
+churn: {enabled: false, seconds: 120, target_ops_per_second: 50}
+engines:
+  surrealdb_cloud:
+    mode: cloud
+    transport: ws
+    endpoint_env: SURREAL_CLOUD_ENDPOINT
+    auth_mode: userpass
+    auth_level: root
+    user_env: SURREAL_CLOUD_USER
+    password_env: SURREAL_CLOUD_PASSWORD
+    load_workers: 1
+    max_request_bytes: 524288
+    namespace: fvb
+    database: bench
+cloud:
+  instance:
+    provider_region: AWS EU West (Ireland)
+    instance_type: 4xlarge
+    declared_vcpus: 16
+    declared_ram_gib: 64
+    compute_node_count: 1
+    plan: Start
+    hourly_rate_usd: 2.409
+  cost:
+    estimated_cell_minutes: 10
+    spend_threshold_usd: 25
+    acknowledged: true
+    run_wall_clock_minutes: 120
+    cell_wall_clock_minutes: 90
