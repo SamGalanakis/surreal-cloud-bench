@@ -1,10 +1,4 @@
-# ⚠️ AI-GENERATED · UNVERIFIED
 
-**Everything here — code, results, numbers — was written and run by AI agents and has not been reviewed by a human. Reproduce before you trust it.**
-
-**This is one machine, one instance, one afternoon. Not a vendor benchmark. If you are from SurrealDB and think this is wrong, you are probably right about something — please open an issue.**
-
----
 
 # surreal-cloud-bench
 
